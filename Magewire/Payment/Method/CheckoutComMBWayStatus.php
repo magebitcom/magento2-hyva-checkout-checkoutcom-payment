@@ -150,7 +150,11 @@ class CheckoutComMBWayStatus extends Component
             }
 
             $status = $this->getPaymentStatus(
-                $this->getWebhooksForOrder((int)$order->getEntityId(), (string)$order->getIncrementId())
+                $this->getWebhooksForOrder(
+                    (int)$order->getEntityId(),
+                    (string)$order->getIncrementId(),
+                    $this->getPaymentId($order)
+                )
             );
 
             if ($status['state'] === self::OUTCOME_SUCCESS) {
@@ -281,16 +285,38 @@ class CheckoutComMBWayStatus extends Component
     }
 
     /**
+     * Get the Checkout.com payment id the gateway stored on the order's payment
+     *
+     * checkoutcom/magento2 keeps it in the payment's additional information under transaction_info.id
+     * (Utilities::setPaymentData()).
+     *
+     * @param OrderInterface $order
+     * @return string|null null when the order has none
+     */
+    private function getPaymentId(OrderInterface $order): ?string
+    {
+        $additionalInformation = $order->getPayment()?->getAdditionalInformation();
+        $paymentId = is_array($additionalInformation)
+            ? ($additionalInformation['transaction_info']['id'] ?? null)
+            : null;
+
+        return is_string($paymentId) && $paymentId !== '' ? $paymentId : null;
+    }
+
+    /**
      * Get all webhooks stored for the given order
      *
      * Looks the webhooks up by the indexed order_id column the Checkout.com module stores them with (the rows
-     * stay when the order is deleted), and keeps only the events whose payment reference is the order number.
+     * stay when the order is deleted), and keeps only the events whose payment reference is the order number
+     * and, when the order has a Checkout.com payment id, whose payment id (data.id) is that id: with the same
+     * order number in several stores, the gateway can store another payment's webhook under this order.
      *
      * @param int $orderId order entity id
      * @param string $orderIncrement order number
+     * @param string|null $paymentId Checkout.com payment id stored on the order, if any
      * @return array[] rows with the event type and the decoded event data
      */
-    private function getWebhooksForOrder(int $orderId, string $orderIncrement): array
+    private function getWebhooksForOrder(int $orderId, string $orderIncrement, ?string $paymentId): array
     {
         $connection = $this->resourceConnection->getConnection();
         $tableName = $this->resourceConnection->getTableName('checkoutcom_webhooks');
@@ -313,7 +339,10 @@ class CheckoutComMBWayStatus extends Component
                 continue;
             }
 
-            if (is_array($eventData) && ($eventData['data']['reference'] ?? null) === $orderIncrement) {
+            if (is_array($eventData)
+                && ($eventData['data']['reference'] ?? null) === $orderIncrement
+                && ($paymentId === null || ($eventData['data']['id'] ?? null) === $paymentId)
+            ) {
                 $events[] = [
                     'type' => (string)$webhook['event_type'],
                     'data' => $eventData,

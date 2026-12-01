@@ -21,6 +21,7 @@ use Magento\Framework\Serialize\Serializer\Json;
 use Magento\Framework\Stdlib\DateTime\DateTime;
 use Magento\Framework\UrlInterface;
 use Magento\Sales\Model\Order;
+use Magento\Sales\Model\Order\Payment;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -31,11 +32,13 @@ class CheckoutComMBWayStatusTest extends TestCase
     private const ORDER_ID = 42;
     private const INCREMENT_ID = '000000042';
     private const QUOTE_ID = 7;
+    private const PAYMENT_ID = 'pay_mbway_1';
 
     private MbWayOrderResolver|MockObject $resolver;
     private AttemptQuoteRestorer|MockObject $restorer;
     private ManagerInterface|MockObject $messages;
     private array $webhooks = [];
+    private array $additionalSuccessStates = [];
 
     protected function setUp(): void
     {
@@ -147,6 +150,30 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->assertTrue($this->poll()->isPolling);
     }
 
+    public function testIgnoresEventsOfAnotherPaymentWithTheSameOrderNumber(): void
+    {
+        // Same order number in another store: the gateway stored that payment's webhook under this order
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->webhooks = [
+            $this->webhook('payment_declined', ['response_code' => '20051'], self::INCREMENT_ID, 'pay_other'),
+            $this->webhook('payment_approved', ['response_code' => '10000'], self::INCREMENT_ID, 'pay_other'),
+        ];
+        $this->restorer->expects($this->never())->method('restore');
+
+        $component = $this->poll();
+
+        $this->assertTrue($component->isPolling);
+        $this->assertSame([], $component->redirects);
+    }
+
+    public function testMatchesByReferenceWhenTheOrderHasNoPaymentId(): void
+    {
+        $this->resolver->method('resolve')->willReturn($this->createOrder(30, null));
+        $this->webhooks = [$this->webhook('payment_approved', ['response_code' => '10000'], self::INCREMENT_ID, 'pay_x')];
+
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_SUCCESS, $this->poll()->outcome);
+    }
+
     public function testNothingToWaitFor(): void
     {
         $this->resolver->method('resolve')->willReturn(null);
@@ -175,7 +202,7 @@ class CheckoutComMBWayStatusTest extends TestCase
         $url->method('getUrl')->willReturnCallback(fn ($path) => 'https://shop.test/' . $path);
 
         $config = $this->createMock(MbWay::class);
-        $config->method('getMbWayAdditionalSuccessStates')->willReturn([]);
+        $config->method('getMbWayAdditionalSuccessStates')->willReturnCallback(fn () => $this->additionalSuccessStates);
 
         $component = new class(
             new Json(),
@@ -209,8 +236,12 @@ class CheckoutComMBWayStatusTest extends TestCase
         return $dateTime;
     }
 
-    private function webhook(string $type, array $data, string $reference = self::INCREMENT_ID): array
-    {
+    private function webhook(
+        string $type,
+        array $data,
+        string $reference = self::INCREMENT_ID,
+        string $paymentId = self::PAYMENT_ID
+    ): array {
         static $id = 0;
 
         return [
@@ -218,14 +249,19 @@ class CheckoutComMBWayStatusTest extends TestCase
             'event_type' => $type,
             'event_data' => json_encode([
                 'type' => $type,
-                'data' => $data + ['reference' => $reference, 'response_summary' => 'Declined'],
+                'data' => $data + ['id' => $paymentId, 'reference' => $reference, 'response_summary' => 'Declined'],
             ]),
         ];
     }
 
-    private function createOrder(int $ageSeconds = 30): Order
+    private function createOrder(int $ageSeconds = 30, ?string $paymentId = self::PAYMENT_ID): Order
     {
+        $payment = $this->createMock(Payment::class);
+        $payment->method('getAdditionalInformation')
+            ->willReturn($paymentId === null ? [] : ['transaction_info' => ['id' => $paymentId]]);
+
         $order = $this->createMock(Order::class);
+        $order->method('getPayment')->willReturn($payment);
         $order->method('getEntityId')->willReturn(self::ORDER_ID);
         $order->method('getIncrementId')->willReturn(self::INCREMENT_ID);
         $order->method('getQuoteId')->willReturn(self::QUOTE_ID);
