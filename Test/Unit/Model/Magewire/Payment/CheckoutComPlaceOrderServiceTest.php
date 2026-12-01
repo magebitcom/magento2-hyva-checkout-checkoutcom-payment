@@ -9,11 +9,11 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Test\Unit\Model\Magewire\Payment;
 
+use Checkout\HttpMetadata;
 use CheckoutCom\Magento2\Gateway\Config\Config;
 use CheckoutCom\Magento2\Helper\Logger;
 use CheckoutCom\Magento2\Helper\Utilities;
 use CheckoutCom\Magento2\Model\Methods\CardPaymentMethod;
-use CheckoutCom\Magento2\Model\Service\ApiHandlerService;
 use CheckoutCom\Magento2\Model\Service\MethodHandlerService;
 use CheckoutCom\Magento2\Model\Service\OrderHandlerService;
 use CheckoutCom\Magento2\Model\Service\OrderStatusHandlerService;
@@ -37,8 +37,6 @@ use Magento\Quote\Model\Quote;
 use Magento\Quote\Model\Quote\Payment as QuotePayment;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
-use Magento\Store\Api\Data\StoreInterface;
-use Magento\Store\Model\StoreManagerInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -49,7 +47,10 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
     private const STORE_ID = 1;
     private const RESERVED_ID = '000000100';
     private const ORDER_ENTITY_ID = 4711;
-    private const VALID = ['http_metadata' => 'valid'];
+    private const GENERIC_FAILURE = 'The transaction could not be processed. It is highly likely that the used card'
+        . ' has issues, or that the given shipping or billing details contain problematic data.';
+
+    private array $valid;
 
     private CheckoutSessionStub $session;
     private Config|MockObject $config;
@@ -61,9 +62,12 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
     private AttemptQuoteRestorer|MockObject $quoteRestorer;
     private LoggerInterface|MockObject $psrLogger;
     private Utilities|MockObject $utilities;
+    private Logger|MockObject $logger;
+    private array $cleanupCalls = [];
 
     protected function setUp(): void
     {
+        $this->valid = ['http_metadata' => new HttpMetadata('Created', 201, [], '1.1')];
         $this->session = new CheckoutSessionStub([
             CheckoutComCard::PAYMENT_TOKEN => 'tok_123',
             'last_real_order_id' => '000000001',
@@ -90,6 +94,7 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->psrLogger = $this->createMock(LoggerInterface::class);
         $this->utilities = $this->createMock(Utilities::class);
         $this->utilities->method('setPaymentData')->willReturnArgument(0);
+        $this->logger = $this->createMock(Logger::class);
     }
 
     public function testReturnsTheRealOrderIdOfAnAcceptedPayment(): void
@@ -106,11 +111,28 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->assertSame('checkout/onepage/success', $service->getRedirectUrl($this->createQuote()));
     }
 
+    public function testFailingDiagnosticLogsNeverTurnAnAcceptedPaymentIntoAFailure(): void
+    {
+        $this->useOrderFirst();
+        $order = $this->createOrder();
+        $this->orderHandler->method('handleOrder')->willReturn($order);
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->accepted('Captured'));
+        $this->logger->method('display')->willThrowException(new \RuntimeException('log disk full'));
+        $this->logger->method('write')->willThrowException(new \RuntimeException('log disk full'));
+        $this->psrLogger->method('info')->willThrowException(new \RuntimeException('log disk full'));
+
+        $this->orderRepository->expects($this->once())->method('save')->with($order);
+        $this->quoteRestorer->expects($this->never())->method('restore');
+        $this->orderStatusHandler->expects($this->never())->method('handleFailedPayment');
+
+        $this->assertSame(self::ORDER_ENTITY_ID, $this->createService()->placeOrder($this->createQuote()));
+    }
+
     public function testDeclineInPaymentFirstModeNeverRestoresAnotherOrdersCart(): void
     {
         $this->usePaymentFirst();
         $this->gatewayMethod->method('sendPaymentRequest')
-            ->willReturn(self::VALID + ['status' => 'Declined', 'response_summary' => 'Insufficient Funds']);
+            ->willReturn($this->valid + ['status' => 'Declined', 'response_summary' => 'Insufficient Funds']);
         $this->orderHandler->expects($this->never())->method('handleOrder');
         $this->quoteRestorer->expects($this->never())->method('restore');
         $this->orderStatusHandler->expects($this->never())->method('handleFailedPayment');
@@ -119,12 +141,46 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->assertSame(0, $this->session->restoreQuoteCalls);
     }
 
+    public function testDeclineInPaymentFirstModeNeverTouchesAnOrderFoundForTheSameCart(): void
+    {
+        // Another request for the same cart placed an order under the same reserved number
+        $this->usePaymentFirst();
+        $this->orderHandler = $this->createMock(OrderHandlerService::class);
+        $this->orderHandler->method('isOrder')->willReturnCallback(
+            fn ($order) => $order instanceof Order && $order->getId() > 0
+        );
+        $this->orderHandler->method('getOrder')->willReturn($this->createOrder());
+        $this->watchCleanup();
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->valid + ['status' => 'Declined']);
+
+        $this->assertRefused('Your payment was declined.');
+        $this->assertSame([], $this->cleanupCalls);
+    }
+
+    public function testOrderFirstFailureInsideOrderCreationNeverTouchesAnOrderFoundByLookup(): void
+    {
+        // handleOrder() failed after another request (or this one) saved an order for the cart: not ours to cancel
+        $this->useOrderFirst();
+        $this->orderHandler = $this->createMock(OrderHandlerService::class);
+        $this->orderHandler->method('setMethodId')->willReturnSelf();
+        $this->orderHandler->method('isOrder')->willReturnCallback(
+            fn ($order) => $order instanceof Order && $order->getId() > 0
+        );
+        $this->orderHandler->method('getOrder')->willReturn($this->createOrder());
+        $this->orderHandler->method('handleOrder')->willThrowException(new \RuntimeException('submit failed'));
+        $this->watchCleanup();
+        $this->gatewayMethod->expects($this->never())->method('sendPaymentRequest');
+
+        $this->assertRefused(self::GENERIC_FAILURE);
+        $this->assertSame([], $this->cleanupCalls);
+    }
+
     public function testDeclineInOrderFirstModeRestoresOnlyTheAttemptsOrderOnce(): void
     {
         $this->useOrderFirst();
         $order = $this->createOrder();
         $this->orderHandler->method('handleOrder')->willReturn($order);
-        $this->gatewayMethod->method('sendPaymentRequest')->willReturn(self::VALID + ['status' => 'Declined']);
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->valid + ['status' => 'Declined']);
 
         $this->quoteRestorer->expects($this->once())->method('restore')->with(self::QUOTE_ID, $order);
         $this->orderStatusHandler->expects($this->once())->method('handleFailedPayment')->with($order);
@@ -138,7 +194,7 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->useOrderFirst();
         $order = $this->createOrder();
         $this->orderHandler->method('handleOrder')->willReturn($order);
-        $this->gatewayMethod->method('sendPaymentRequest')->willReturn(self::VALID + ['status' => 'Declined']);
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->valid + ['status' => 'Declined']);
 
         $this->quoteRestorer->expects($this->once())->method('restore');
         $this->orderStatusHandler->expects($this->once())->method('handleFailedPayment')
@@ -172,6 +228,41 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
             'We could not complete your order, but your payment may have been taken. Please do not pay'
             . ' again; contact us and quote reference ' . self::RESERVED_ID . '.'
         );
+    }
+
+    public function testDeactivatesTheCartWhenSubmissionFailsAfterAnAcceptedPayment(): void
+    {
+        // Checkout.com took the payment, then Magento refused to submit the quote: no order exists
+        $this->usePaymentFirst();
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->accepted());
+        $this->orderHandler->method('handleOrder')
+            ->willThrowException(new LocalizedException(__('Some of the products are out of stock.')));
+        $quote = $this->createQuote();
+
+        $this->quoteRestorer->expects($this->once())->method('release')->with($this->identicalTo($quote));
+        $this->quoteRestorer->expects($this->never())->method('restore');
+        $this->orderHandler->expects($this->never())->method('deleteOrder');
+        $this->orderRepository->expects($this->never())->method('save');
+        $this->psrLogger->expects($this->once())->method('critical')->with(
+            $this->stringContains('Reconcile the payment with the order manually'),
+            $this->callback(fn (array $context) => $context['payment_id'] === 'pay_1'
+                && $context['quote_id'] === self::QUOTE_ID
+                && $context['reference'] === self::RESERVED_ID
+                && $context['order_increment'] === null)
+        );
+
+        $service = $this->createService();
+
+        try {
+            $service->placeOrder($quote);
+            $this->fail('The order was placed');
+        } catch (LocalizedException $e) {
+            $this->assertSame(
+                'We could not complete your order, but your payment may have been taken. Please do not pay'
+                . ' again; contact us and quote reference ' . self::RESERVED_ID . '.',
+                $e->getMessage()
+            );
+        }
     }
 
     public function testKeepsTheOrderOfAnAcceptedPaymentInOrderFirstMode(): void
@@ -245,6 +336,23 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->assertRefused('Please enter valid card details.');
     }
 
+    /**
+     * Record cleanup calls instead of expecting none: a failed expectation thrown inside the cleanup would be
+     * caught and logged by the service's own cleanup guard
+     */
+    private function watchCleanup(): void
+    {
+        $record = function (string $call) {
+            return function () use ($call) {
+                $this->cleanupCalls[] = $call;
+                return true;
+            };
+        };
+        $this->quoteRestorer->method('restore')->willReturnCallback($record('restore'));
+        $this->orderHandler->method('deleteOrder')->willReturnCallback($record('deleteOrder'));
+        $this->orderStatusHandler->method('handleFailedPayment')->willReturnCallback($record('handleFailedPayment'));
+    }
+
     private function assertRefused(string $message, string $method = 'checkoutcom_card_payment'): void
     {
         $service = $this->createService();
@@ -272,7 +380,7 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
 
     private function accepted(string $status = 'Authorized'): array
     {
-        return self::VALID + ['id' => 'pay_1', 'status' => $status];
+        return $this->valid + ['id' => 'pay_1', 'status' => $status];
     }
 
     private function createService(): CheckoutComPlaceOrderService
@@ -280,28 +388,15 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $methodHandler = $this->createMock(MethodHandlerService::class);
         $methodHandler->method('get')->willReturn($this->gatewayMethod);
 
-        $api = $this->createMock(ApiHandlerService::class);
-        $api->method('init')->willReturnSelf();
-        $api->method('isValidResponse')->willReturnCallback(
-            fn (array $response) => ($response['http_metadata'] ?? null) === 'valid'
-        );
-
-        $store = $this->createMock(StoreInterface::class);
-        $store->method('getCode')->willReturn('default');
-        $storeManager = $this->createMock(StoreManagerInterface::class);
-        $storeManager->method('getStore')->willReturn($store);
-
         return new CheckoutComPlaceOrderService(
-            storeManager: $storeManager,
             scopeConfig: $this->createMock(ScopeConfigInterface::class),
             quoteHandler: $this->quoteHandler,
             orderHandler: $this->orderHandler,
             orderStatusHandler: $this->orderStatusHandler,
             methodHandler: $methodHandler,
-            apiHandler: $api,
             paymentErrorHandler: $this->createMock(PaymentErrorHandlerService::class),
             utilities: $this->utilities,
-            logger: $this->createMock(Logger::class),
+            logger: $this->logger,
             psrLogger: $this->psrLogger,
             session: $this->session,
             orderRepository: $this->orderRepository,

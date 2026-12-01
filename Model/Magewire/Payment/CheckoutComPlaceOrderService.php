@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Model\Magewire\Payment;
 
+use Checkout\HttpMetadata;
 use CheckoutCom\Magento2\Gateway\Config\Config;
 use CheckoutCom\Magento2\Helper\Logger;
 use Psr\Log\LoggerInterface;
@@ -40,7 +41,6 @@ use Magento\Quote\Model\Quote;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
 use Magento\Store\Model\ScopeInterface;
-use Magento\Store\Model\StoreManagerInterface;
 
 class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
 {
@@ -76,13 +76,20 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     private ?array $acceptedPayment = null;
 
     /**
-     * @param StoreManagerInterface $storeManager
+     * Entity id of the order this place-order attempt created, as returned by the gateway's handleOrder()
+     *
+     * The failed-payment cleanup only ever acts on this order; it never looks an order up.
+     *
+     * @var int|null
+     */
+    private ?int $createdOrderId = null;
+
+    /**
      * @param ScopeConfigInterface $scopeConfig
      * @param QuoteHandlerService $quoteHandler
      * @param OrderHandlerService $orderHandler
      * @param OrderStatusHandlerService $orderStatusHandler
      * @param MethodHandlerService $methodHandler
-     * @param ApiHandlerService $apiHandler
      * @param PaymentErrorHandlerService $paymentErrorHandler
      * @param Utilities $utilities
      * @param Logger $logger
@@ -97,13 +104,11 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * @param AbstractOrderData|null $orderData
      */
     public function __construct(
-        private readonly StoreManagerInterface $storeManager,
         private readonly ScopeConfigInterface $scopeConfig,
         private readonly QuoteHandlerService $quoteHandler,
         private readonly OrderHandlerService $orderHandler,
         private readonly OrderStatusHandlerService $orderStatusHandler,
         private readonly MethodHandlerService $methodHandler,
-        private readonly ApiHandlerService $apiHandler,
         private readonly PaymentErrorHandlerService $paymentErrorHandler,
         private readonly Utilities $utilities,
         private readonly Logger $logger,
@@ -138,6 +143,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         $this->errorMessage = null;
         $this->isAttemptCleanedUp = false;
         $this->acceptedPayment = null;
+        $this->createdOrderId = null;
 
         $method = (string)$quote->getPayment()->getMethod();
         $data = $this->getPaymentData($method);
@@ -171,7 +177,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             $reservedOrderId = $paymentFirst ? $this->quoteHandler->getReference($quote) : null;
 
             // Create order if it is needed before payment
-            $order = $orderFirst ? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote) : null;
+            $order = $orderFirst ? $this->createOrder($quote, $data) : null;
 
             if (($paymentFirst && $this->quoteHandler->isQuote($quote) && $reservedOrderId !== null)
                 || ($orderFirst && $this->orderHandler->isOrder($order))
@@ -185,22 +191,24 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                 $failure = __('The order could not be processed.');
             }
         } catch (Throwable $e) {
-            $failure = __('The transaction could not be processed. It is highly likely that the used card has issues, or that the given shipping or billing details contain problematic data.');
-            if (isset($e->error_details)) {
-                $this->logger->write("Checkout.com API error: " . json_encode($e->error_details ?? []));
-            }
-            $this->logger->write($e->getMessage());
-
             if ($this->acceptedPayment !== null) {
                 // The payment was taken but its order failed: no cleanup, keep both for the merchant to reconcile
                 $this->keepAcceptedPayment($quote, $order, $e);
             }
+
+            $failure = __('The transaction could not be processed. It is highly likely that the used card has issues, or that the given shipping or billing details contain problematic data.');
+            $this->logDiagnostics(function () use ($e) {
+                if (isset($e->error_details)) {
+                    $this->logger->write("Checkout.com API error: " . json_encode($e->error_details ?? []));
+                }
+                $this->logger->write($e->getMessage());
+            });
         }
 
-        $this->logger->write((string)$failure);
+        $this->logDiagnostics(fn () => $this->logger->write((string)$failure));
 
         try {
-            $this->cleanupFailedAttempt($quote, $order);
+            $this->cleanupFailedAttempt($order);
         } catch (Throwable $cleanupException) {
             // The shopper still gets the payment failure below; the cleanup is not retried
             $this->psrLogger->critical('Checkout.com: failed payment could not be cleaned up', [
@@ -243,18 +251,22 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         // Get response and success
         $response = $this->requestPayment($quote, $data, $amount, $currency, $reference);
 
-        // Logging
-        $this->logger->display($response);
-
-        // Process the response
-        $storeCode = $this->storeManager->getStore()->getCode();
-        $api = $this->apiHandler->init($storeCode, ScopeInterface::SCOPE_STORE);
+        // Classify the response before anything that can fail: once the gateway accepted the payment, a later
+        // error must be handled as an accepted payment, never as a refusal
 
         // Check if response is declined immediately
         $isDeclined = is_array($response) && ($response['status'] ?? null) === 'Declined';
 
         // Standard API response validation; the APM method returns null for an unsupported currency
-        $isValidResponse = is_array($response) && $api->isValidResponse($response);
+        $isValidResponse = is_array($response) && $this->isValidResponse($response);
+
+        if ($isValidResponse && !$isDeclined) {
+            // From here on the payment is taken: record it so that a later failure keeps it for reconciliation
+            $this->recordAcceptedPayment($quote, $response, $reference);
+        }
+
+        // Logging
+        $this->logDiagnostics(fn () => $this->logger->display($response));
 
         if (!$isValidResponse || $isDeclined) {
             $failure = $this->getRefusalMessage($response, $isDeclined);
@@ -262,11 +274,8 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             return null;
         }
 
-        // From here on the payment is taken: record it so that a later failure keeps it for reconciliation
-        $this->recordAcceptedPayment($quote, $response, $reference);
-
         // Create an order if processing is payment first
-        $order = $order ?? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote);
+        $order = $order ?? $this->createOrder($quote, $data);
 
         // Add the payment info to the order
         $order = $this->utilities->setPaymentData($order, $response, $data);
@@ -291,6 +300,25 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     }
 
     /**
+     * Create the order from the quote and remember it as the order of this attempt
+     *
+     * @param Quote $quote
+     * @param array $data
+     * @return Order
+     * @throws LocalizedException|Throwable
+     */
+    private function createOrder(Quote $quote, array $data): Order
+    {
+        $order = $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote);
+
+        if ($this->orderHandler->isOrder($order)) {
+            $this->createdOrderId = (int)$order->getEntityId();
+        }
+
+        return $order;
+    }
+
+    /**
      * Record a payment the gateway accepted in this attempt, and log it
      *
      * @param Quote $quote
@@ -306,12 +334,44 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             'reference' => $reference,
         ];
 
-        $this->psrLogger->info('Checkout.com: payment accepted', [
+        $this->logDiagnostics(fn () => $this->psrLogger->info('Checkout.com: payment accepted', [
             'payment_id' => $this->acceptedPayment['id'],
             'status' => $this->acceptedPayment['status'],
             'reference' => $reference,
             'quote_id' => $quote->getId(),
-        ]);
+        ]));
+    }
+
+    /**
+     * Whether the gateway answered the payment request with a successful HTTP status
+     *
+     * Same check as the gateway's ApiHandlerService::isValidResponse(), without its API initialisation and
+     * diagnostic logging, so that classifying the response cannot fail.
+     *
+     * @param array $response
+     * @return bool
+     */
+    private function isValidResponse(array $response): bool
+    {
+        $metadata = $response['http_metadata'] ?? null;
+
+        return $metadata instanceof HttpMetadata
+            && in_array((int)$metadata->getStatusCode(), ApiHandlerService::VALID_RESPONSE_CODE, true);
+    }
+
+    /**
+     * Write diagnostic log entries without ever letting a logging failure reach the payment handling
+     *
+     * @param callable $log
+     * @return void
+     */
+    private function logDiagnostics(callable $log): void
+    {
+        try {
+            $log();
+        } catch (Throwable) {
+            // Diagnostics only: the payment outcome is already decided and must not change because of the log
+        }
     }
 
     /**
@@ -320,6 +380,9 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * The payment is not voided or refunded here and the attempt is not cleaned up: the order (if any) is kept
      * and the cart is not given back, so the merchant can reconcile the payment with the order. The merchant is
      * alerted with a critical log entry, and the shopper is asked to contact the store instead of paying again.
+     *
+     * The quote is deactivated and detached from the session: when Magento rejected the order before
+     * submitting the quote, it would otherwise stay a payable cart and a second submission could charge again.
      *
      * @param Quote $quote
      * @param mixed $order the order this attempt created, if any
@@ -331,7 +394,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     {
         $payment = $this->acceptedPayment;
 
-        $this->psrLogger->critical(
+        $this->logDiagnostics(fn () => $this->psrLogger->critical(
             'Checkout.com: payment accepted but the order failed. Reconcile the payment with the order manually.',
             [
                 'payment_id' => $payment['id'],
@@ -341,7 +404,16 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                 'order_increment' => $this->orderHandler->isOrder($order) ? $order->getIncrementId() : null,
                 'error' => $exception->getMessage(),
             ]
-        );
+        ));
+
+        try {
+            $this->quoteRestorer->release($quote);
+        } catch (Throwable $releaseException) {
+            $this->logDiagnostics(fn () => $this->psrLogger->critical(
+                'Checkout.com: the cart of an accepted payment could not be deactivated',
+                ['quote_id' => $quote->getId(), 'error' => $releaseException->getMessage()]
+            ));
+        }
 
         $this->refuse($this->getUnreconciledMessage($payment['reference']));
     }
@@ -387,7 +459,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         );
 
         if ($debug && $gatewayResponses) {
-            $this->logger->write($this->json->serialize($response));
+            $this->logDiagnostics(fn () => $this->logger->write($this->json->serialize($response)));
         }
 
         return __('The transaction could not be processed.');
@@ -451,16 +523,17 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     /**
      * Clean up after a failed payment attempt: give the shopper their cart back and handle the attempt's order
      *
-     * Acts only on the quote being paid for and on the order this attempt created. When no order was created,
-     * the quote is still the shopper's active cart and is left as it is; the session's last order (which may be
-     * an earlier, successful purchase) is never touched. Runs at most once per attempt, even when it fails.
+     * Acts only on the order this attempt created, identified by the entity id handleOrder() returned in this
+     * call, and on that order's quote. No order is ever looked up: an order found by quote, store and reserved
+     * order number may belong to another, successful request for the same cart. When this attempt created no
+     * order (always the case for a refused payment in payment-first mode), nothing is cleaned up and the quote
+     * stays the shopper's cart. Runs at most once per attempt, even when it fails.
      *
-     * @param Quote $quote
      * @param mixed $order the order this attempt created, if any
      * @return void
      * @throws LocalizedException
      */
-    private function cleanupFailedAttempt(Quote $quote, $order): void
+    private function cleanupFailedAttempt($order): void
     {
         if ($this->isAttemptCleanedUp) {
             return;
@@ -468,12 +541,10 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
 
         $this->isAttemptCleanedUp = true;
 
-        if (!$this->orderHandler->isOrder($order)) {
-            // The error may have occurred after the order was placed but before it was returned
-            $order = $this->findAttemptOrder($quote);
-        }
-
-        if ($order === null) {
+        if ($this->createdOrderId === null
+            || !$this->orderHandler->isOrder($order)
+            || (int)$order->getEntityId() !== $this->createdOrderId
+        ) {
             return;
         }
 
@@ -486,29 +557,6 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             // order; an order whose payment was accepted never gets here (see keepAcceptedPayment())
             $this->orderHandler->deleteOrder($order);
         }
-    }
-
-    /**
-     * Find the order placed from the quote under the order number reserved for this attempt
-     *
-     * @param Quote $quote
-     * @return Order|null
-     */
-    private function findAttemptOrder(Quote $quote): ?Order
-    {
-        $reservedOrderId = (string)$quote->getReservedOrderId();
-
-        if ($reservedOrderId === '' || !$quote->getId()) {
-            return null;
-        }
-
-        $order = $this->orderHandler->getOrder([
-            'increment_id' => $reservedOrderId,
-            'quote_id' => (int)$quote->getId(),
-            'store_id' => (int)$quote->getStoreId(),
-        ]);
-
-        return $this->orderHandler->isOrder($order) ? $order : null;
     }
 
     /**

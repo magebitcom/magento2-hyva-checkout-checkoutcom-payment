@@ -13,6 +13,7 @@ use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\Event\ManagerInterface as EventManager;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Api\CartRepositoryInterface;
+use Magento\Quote\Api\Data\CartInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 
 /**
@@ -77,5 +78,27 @@ class AttemptQuoteRestorer
         }
 
         return true;
+    }
+
+    /**
+     * Take the quote of a payment that was accepted without a completed order out of use
+     *
+     * The quote is deactivated and, when it is the session's cart, detached from the checkout session so the
+     * shopper starts with a new, empty cart: it can no longer be submitted, or paid for a second time.
+     * The given quote object itself is changed, so a later save of it keeps it inactive.
+     *
+     * @param CartInterface $quote
+     * @return void
+     */
+    public function release(CartInterface $quote): void
+    {
+        if ($quote->getIsActive()) {
+            $quote->setIsActive(false);
+            $this->cartRepository->save($quote);
+        }
+
+        if ((int)$this->checkoutSession->getQuoteId() === (int)$quote->getId()) {
+            $this->checkoutSession->clearQuote();
+        }
     }
 }

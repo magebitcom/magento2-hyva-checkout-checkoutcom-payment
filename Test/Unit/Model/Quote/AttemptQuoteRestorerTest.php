@@ -79,6 +79,40 @@ class AttemptQuoteRestorerTest extends TestCase
         $this->assertFalse($restorer->restore(0));
     }
 
+    public function testReleaseDeactivatesTheQuoteAndDetachesItFromTheSession(): void
+    {
+        $quote = $this->createQuote(7, true);
+        $quote->expects($this->once())->method('setIsActive')->with(false)->willReturnSelf();
+
+        $repository = $this->createMock(CartRepositoryInterface::class);
+        $repository->expects($this->once())->method('save')->with($quote);
+
+        $session = new CheckoutSessionStub(['quote_id' => 7]);
+        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+
+        $restorer->release($quote);
+
+        $this->assertSame(1, $session->clearQuoteCalls);
+        $this->assertNull($session->values['quote_id']);
+    }
+
+    public function testReleaseLeavesAnotherSessionCartAttached(): void
+    {
+        $quote = $this->createQuote(7, false);
+        $quote->expects($this->never())->method('setIsActive');
+
+        $repository = $this->createMock(CartRepositoryInterface::class);
+        $repository->expects($this->never())->method('save');
+
+        $session = new CheckoutSessionStub(['quote_id' => 9]);
+        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+
+        $restorer->release($quote);
+
+        $this->assertSame(0, $session->clearQuoteCalls);
+        $this->assertSame(9, $session->values['quote_id']);
+    }
+
     private function createQuote(int $id, bool $isActive): Quote
     {
         $quote = $this->createMock(Quote::class);

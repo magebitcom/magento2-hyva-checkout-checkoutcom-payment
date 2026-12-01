@@ -59,6 +59,38 @@ class CheckoutSessionStub extends Session
     }
 
     /**
+     * @var int
+     */
+    public int $clearQuoteCalls = 0;
+
+    /**
+     * @inheritDoc
+     */
+    public function getQuoteId()
+    {
+        return $this->values['quote_id'] ?? null;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function setQuoteId($quoteId)
+    {
+        $this->values['quote_id'] = $quoteId;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function clearQuote()
+    {
+        $this->clearQuoteCalls++;
+        $this->values['quote_id'] = null;
+
+        return $this;
+    }
+
+    /**
      * @inheritDoc
      */
     public function restoreQuote()
