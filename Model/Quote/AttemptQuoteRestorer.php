@@ -40,7 +40,9 @@ class AttemptQuoteRestorer
     /**
      * Reactivate the quote of a failed attempt and make it the session quote
      *
-     * A quote that is still active is left as it is, so calling this again is harmless.
+     * A quote that is still active is left as it is, so calling this again is harmless. When the session
+     * already holds another active cart with items (the shopper started a new cart, e.g. while a late MB WAY
+     * decline arrived in an old status tab), that newer cart is kept and the old quote stays inactive.
      *
      * @param int $quoteId quote the failed attempt's order was created from
      * @param OrderInterface|null $order the order the failed attempt created, when it still exists
@@ -62,7 +64,7 @@ class AttemptQuoteRestorer
             return false;
         }
 
-        if ($quote->getIsActive()) {
+        if ($quote->getIsActive() || $this->hasOtherActiveCart($quoteId)) {
             return false;
         }
 
@@ -78,6 +80,29 @@ class AttemptQuoteRestorer
         }
 
         return true;
+    }
+
+    /**
+     * Whether the checkout session holds an active cart with items other than the given quote
+     *
+     * @param int $quoteId
+     * @return bool
+     */
+    public function hasOtherActiveCart(int $quoteId): bool
+    {
+        $sessionQuoteId = (int)$this->checkoutSession->getQuoteId();
+
+        if ($sessionQuoteId <= 0 || $sessionQuoteId === $quoteId) {
+            return false;
+        }
+
+        try {
+            $sessionQuote = $this->cartRepository->get($sessionQuoteId);
+        } catch (NoSuchEntityException) {
+            return false;
+        }
+
+        return $sessionQuote->getIsActive() && (int)$sessionQuote->getItemsCount() > 0;
     }
 
     /**

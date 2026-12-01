@@ -61,6 +61,43 @@ class AttemptQuoteRestorerTest extends TestCase
         $this->assertNull($session->replacedQuote);
     }
 
+    public function testKeepsANewerCartOfTheSession(): void
+    {
+        $quote = $this->createQuote(7, false);
+        $quote->expects($this->never())->method('setIsActive');
+        $newerCart = $this->createQuote(9, true);
+        $newerCart->method('getItemsCount')->willReturn(2);
+
+        $repository = $this->createMock(CartRepositoryInterface::class);
+        $repository->method('get')->willReturnCallback(fn (int $id) => $id === 9 ? $newerCart : $quote);
+        $repository->expects($this->never())->method('save');
+
+        $session = new CheckoutSessionStub(['quote_id' => 9]);
+        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+
+        $this->assertTrue($restorer->hasOtherActiveCart(7));
+        $this->assertFalse($restorer->restore(7));
+        $this->assertNull($session->replacedQuote);
+        $this->assertSame(9, $session->values['quote_id']);
+    }
+
+    public function testReplacesAnEmptyOrInactiveSessionCart(): void
+    {
+        $emptyCart = $this->createQuote(9, true);
+        $emptyCart->method('getItemsCount')->willReturn(0);
+        $repository = $this->createMock(CartRepositoryInterface::class);
+        $repository->method('get')->willReturn($emptyCart);
+
+        $restorer = new AttemptQuoteRestorer(
+            $repository,
+            new CheckoutSessionStub(['quote_id' => 9]),
+            $this->createMock(ManagerInterface::class)
+        );
+
+        $this->assertFalse($restorer->hasOtherActiveCart(7));
+        $this->assertFalse($restorer->hasOtherActiveCart(9));
+    }
+
     public function testRefusesAQuoteThatIsNotTheOrdersQuote(): void
     {
         $repository = $this->createMock(CartRepositoryInterface::class);

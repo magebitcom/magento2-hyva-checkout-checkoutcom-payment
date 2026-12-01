@@ -186,7 +186,9 @@ class CheckoutComMBWayStatus extends Component
      * Stop polling and send the shopper on
      *
      * On a reported failure the cart of this order is given back (only that quote, and only if it is not
-     * active already) and the shopper is sent back to the checkout with a message.
+     * active already) and the shopper is sent back to the checkout with a message. When the session already
+     * holds a newer cart with items, that cart is kept: the shopper is told the old order was not paid and is
+     * sent to the cart.
      *
      * @param string $outcome OUTCOME_SUCCESS, OUTCOME_DECLINED or OUTCOME_NOT_FOUND
      * @param OrderInterface|null $order the polled order of a failure
@@ -204,6 +206,17 @@ class CheckoutComMBWayStatus extends Component
 
         if ($order !== null) {
             try {
+                if ($this->quoteRestorer->hasOtherActiveCart((int)$order->getQuoteId())) {
+                    // A late outcome from an old status tab: keep the shopper's newer cart
+                    $this->messageManager->addErrorMessage(__(
+                        'The MB WAY payment for order %1 was not completed, so that order was not paid.'
+                        . ' Your current cart has been kept.',
+                        $order->getIncrementId()
+                    ));
+                    $this->redirect($this->urlBuilder->getUrl('checkout/cart'));
+                    return;
+                }
+
                 $this->quoteRestorer->restore((int)$order->getQuoteId(), $order);
             } catch (Throwable $e) {
                 $this->logger->error('Checkout.com MB WAY: the cart could not be restored', [

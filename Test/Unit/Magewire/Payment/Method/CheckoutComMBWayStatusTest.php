@@ -73,6 +73,23 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->assertSame(['https://shop.test/hyva_checkout/index'], $component->redirects);
     }
 
+    public function testLateDeclineKeepsTheShoppersNewerCart(): void
+    {
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->webhooks = [$this->webhook('payment_declined', ['response_code' => '20051'])];
+        $this->restorer->method('hasOtherActiveCart')->with(self::QUOTE_ID)->willReturn(true);
+        $this->restorer->expects($this->never())->method('restore');
+        $this->messages->expects($this->once())->method('addErrorMessage')->with(
+            $this->callback(fn ($message) => (string)$message === 'The MB WAY payment for order '
+                . self::INCREMENT_ID . ' was not completed, so that order was not paid. Your current cart has been kept.')
+        );
+
+        $component = $this->poll();
+
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_DECLINED, $component->outcome);
+        $this->assertSame(['https://shop.test/checkout/cart'], $component->redirects);
+    }
+
     public function testDeclineCodeEndsPolling(): void
     {
         $this->resolver->method('resolve')->willReturn($this->createOrder());
