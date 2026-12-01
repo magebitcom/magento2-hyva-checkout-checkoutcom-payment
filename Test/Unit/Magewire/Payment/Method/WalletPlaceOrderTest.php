@@ -29,6 +29,8 @@ use Psr\Log\LoggerInterface;
  */
 class WalletPlaceOrderTest extends TestCase
 {
+    private const BINDING = ['quote' => 'signed', 'currency' => 'EUR', 'total' => '10.00'];
+
     public function testGooglePayReturnsTheRedirectUrlInsteadOfRedirecting(): void
     {
         $session = $this->createSession(CheckoutComGooglePay::METHOD_CODE, CheckoutComGooglePay::PAYMENT_TOKEN);
@@ -36,7 +38,7 @@ class WalletPlaceOrderTest extends TestCase
 
         $this->assertSame(
             ['success' => true, 'redirectUrl' => 'https://shop.test/checkout/onepage/success'],
-            $component->placeOrder()
+            $component->placeOrder(self::BINDING)
         );
         $this->assertSame([], $component->redirects);
         $this->assertSame('success', $component->placeOrderOutcome);
@@ -76,7 +78,7 @@ class WalletPlaceOrderTest extends TestCase
         $service->method('placeOrder')->willThrowException(new LocalizedException(__('Declined')));
         $component = $this->createGooglePay($session, $service);
 
-        $this->assertSame(['success' => false, 'message' => 'Declined'], $component->placeOrder());
+        $this->assertSame(['success' => false, 'message' => 'Declined'], $component->placeOrder(self::BINDING));
         $this->assertSame('failure', $component->placeOrderOutcome);
         $this->assertSame('', $component->placeOrderRedirectUrl);
         $this->assertSame(['Declined'], $component->errors);
@@ -87,10 +89,35 @@ class WalletPlaceOrderTest extends TestCase
         $session = $this->createSession(CheckoutComGooglePay::METHOD_CODE, CheckoutComGooglePay::PAYMENT_TOKEN);
         $provider = $this->createMock(TransactionInfoProvider::class);
         $provider->method('get')->with($session->values['quote'])->willReturn(['totalPrice' => '10.00']);
+        $provider->method('getBinding')->with($session->values['quote'])->willReturn(self::BINDING);
 
         $component = $this->createGooglePay($session, $this->placingService('x'), $provider);
 
         $this->assertSame(['totalPrice' => '10.00'], $component->getTransactionInfo());
+
+        // Set at the end of every request, so the script can open the sheet in the click without a round trip
+        $component->transactionInfo = ['totalPrice' => '1.00'];
+        $component->dehydrate();
+        $this->assertSame(['totalPrice' => '10.00'], $component->transactionInfo);
+        $this->assertSame(self::BINDING, $component->transactionBinding);
+    }
+
+    public function testGooglePayRefusesWhenTheTotalChangedSinceTheSheetWasShown(): void
+    {
+        $session = $this->createSession(CheckoutComGooglePay::METHOD_CODE, CheckoutComGooglePay::PAYMENT_TOKEN);
+        $provider = $this->createMock(TransactionInfoProvider::class);
+        $provider->method('matchesBinding')->willReturn(false);
+        $service = $this->createMock(CheckoutComPlaceOrderService::class);
+        $service->expects($this->never())->method('placeOrder');
+
+        $component = $this->createGooglePay($session, $service, $provider);
+        $result = $component->placeOrder(['quote' => 'signed', 'currency' => 'EUR', 'total' => '9.00']);
+
+        $this->assertFalse($result['success']);
+        $this->assertTrue($result['retry']);
+        $this->assertStringContainsString('total changed', $result['message']);
+        // The single-use token is gone: a retry needs a new authorization
+        $this->assertArrayNotHasKey(CheckoutComGooglePay::PAYMENT_TOKEN, $session->values);
     }
 
     private function createGooglePay(
@@ -104,7 +131,7 @@ class WalletPlaceOrderTest extends TestCase
             $this->createMock(Utilities::class),
             $this->createUrl(),
             $this->createMock(LoggerInterface::class),
-            $provider ?? $this->createMock(TransactionInfoProvider::class)
+            $provider ?? $this->matchingProvider()
         ) extends CheckoutComGooglePay {
             public array $redirects = [];
             public array $errors = [];
@@ -126,6 +153,14 @@ class WalletPlaceOrderTest extends TestCase
         $component->flash = $this->createMock(FlashMessage::class);
 
         return $component;
+    }
+
+    private function matchingProvider(): TransactionInfoProvider
+    {
+        $provider = $this->createMock(TransactionInfoProvider::class);
+        $provider->method('matchesBinding')->willReturnCallback(fn ($quote, $binding) => $binding === self::BINDING);
+
+        return $provider;
     }
 
     private function placingService(string $redirect): CheckoutComPlaceOrderService

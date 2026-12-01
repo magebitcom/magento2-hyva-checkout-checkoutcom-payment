@@ -161,13 +161,19 @@ $googleConfig = $viewModels->require(GooglePay::class);
          * CALLBACK_BUDGET_MS; when the server has not answered by then, the sheet shows a "still processing"
          * error. The placement is never sent twice from this page: a retry in the sheet waits for the same
          * request (the server also refuses a second payment while the first holds the cart), and a placement
-         * that completes after the sheet gave up still takes the shopper to its result.
+         * that completes after the sheet gave up takes the shopper to its result once the sheet is closed.
          */
         ?>
         const CALLBACK_BUDGET_MS = 25000;
         const STILL_PROCESSING = {};
         let placement = null;
         let navigated = false;
+        let pendingRedirectUrl = '';
+        // Set when the button is clicked: the totals the sheet shows, and the checkout validation of that click
+        let sheetBinding = null;
+        let sheetValidation = null;
+        // Settles when the open payment sheet resolves or is closed
+        let sheetSettled = Promise.resolve();
 
         function navigateTo(url) {
             if (navigated || !url) {
@@ -178,8 +184,38 @@ $googleConfig = $viewModels->require(GooglePay::class);
             window.location.assign(url);
         }
 
+        <?php
+        /**
+         * The transaction info is built by the server at the end of every Magewire request of the component (on
+         * load, and on each refresh after a shipping method or coupon change): reading it here needs no round trip.
+         */
+        ?>
+        function readPreparedTransaction() {
+            return {
+                transactionInfo: googlePayComponent.get('transactionInfo'),
+                binding: googlePayComponent.get('transactionBinding')
+            };
+        }
+
+        function isValidBinding(binding) {
+            return binding
+                && typeof binding === 'object'
+                && typeof binding.quote === 'string'
+                && typeof binding.currency === 'string'
+                && typeof binding.total === 'string';
+        }
+
         async function processPayment(paymentData) {
             try {
+                const isValid = await (sheetValidation || Promise.resolve(true));
+
+                if (!isValid) {
+                    return {
+                        success: false,
+                        message: '<?= $escaper->escapeJs(__('Please complete all required information, then pay with Google Pay again.')) ?>'
+                    };
+                }
+
                 let tokenData;
                 if (paymentData.paymentMethodData?.tokenizationData?.token) {
                     const tokenString = paymentData.paymentMethodData.tokenizationData.token;
@@ -197,9 +233,10 @@ $googleConfig = $viewModels->require(GooglePay::class);
                     return { success: false };
                 }
 
-                // Place order through Magewire component; on failure the server shows the shopper why
+                // Place order through Magewire component, for the totals the sheet showed; on failure the server
+                // shows the shopper why
                 await googlePayComponent.setPaymentToken(tokenData);
-                const result = await googlePayComponent.placeOrder();
+                const result = await googlePayComponent.placeOrder(sheetBinding);
 
                 return getPlacementResult(result);
             } catch (error) {
@@ -210,7 +247,7 @@ $googleConfig = $viewModels->require(GooglePay::class);
 
         <?php
         /**
-         * placeOrder() returns {success, redirectUrl, message} (Magewire 3); Magewire versions that do not
+         * placeOrder() returns {success, redirectUrl, message, retry} (Magewire 3); Magewire versions that do not
          * return method results expose the outcome and URL as the placeOrderOutcome and placeOrderRedirectUrl
          * properties.
          */
@@ -252,7 +289,7 @@ $googleConfig = $viewModels->require(GooglePay::class);
         /**
          * The Google Pay sheet waits for this result: it completes with success only once the order was placed,
          * and otherwise shows the error, letting the shopper try again or close the sheet. Navigation to the
-         * order's next page happens only after the sheet is completed (see onGooglePayButtonClick()).
+         * order's next page happens only after the sheet resolved or was closed.
          */
         ?>
         function onPaymentAuthorized(paymentData) {
@@ -266,8 +303,13 @@ $googleConfig = $viewModels->require(GooglePay::class);
                 clearTimeout(timer);
 
                 if (result === STILL_PROCESSING) {
-                    // The sheet may be closed by now; a late success still takes the shopper on
-                    current.then(late => late.success && navigateTo(late.redirectUrl));
+                    // A late success takes the shopper on once the sheet is resolved or closed
+                    current.then(late => {
+                        if (late.success) {
+                            pendingRedirectUrl = late.redirectUrl;
+                            sheetSettled.then(() => navigateTo(late.redirectUrl));
+                        }
+                    });
 
                     return errorState(
                         'OTHER_ERROR',
@@ -281,14 +323,19 @@ $googleConfig = $viewModels->require(GooglePay::class);
                 }
 
                 return errorState(
-                    'PAYMENT_DATA_INVALID',
+                    result.retry ? 'OTHER_ERROR' : 'PAYMENT_DATA_INVALID',
                     result.message || '<?= $escaper->escapeJs(__('Your payment could not be completed. Please try again or choose another payment method.')) ?>'
                 );
             });
         }
 
-        let pendingRedirectUrl = '';
-
+        <?php
+        /**
+         * Opens the sheet synchronously in the click handler: browsers only allow the payment sheet while the
+         * click's user activation lasts, which an awaited server round trip would use up. The checkout
+         * validation starts in the same click and is awaited in onPaymentAuthorized() before the order is placed.
+         */
+        ?>
         function onGooglePayButtonClick(client) {
             if (placement) {
                 // A placement is still running: never start another one from this page
@@ -296,45 +343,44 @@ $googleConfig = $viewModels->require(GooglePay::class);
                 return;
             }
 
-            // Validate the checkout and fetch the current totals from the server at the same time
-            Promise.all([
-                hyvaCheckout.validation.validate(),
-                googlePayComponent.getTransactionInfo()
-            ]).then(([isValid, transactionInfo]) => {
-                if (!isValid) {
-                    displayError('Please complete all required information before proceeding with Google Pay');
-                    return;
-                }
+            const prepared = readPreparedTransaction();
 
-                if (!isValidTransactionInfo(transactionInfo)) {
-                    displayError('<?= $escaper->escapeJs(__('Google Pay is not available for this cart right now. Please refresh the page or choose another payment method.')) ?>');
-                    return;
-                }
+            if (!isValidTransactionInfo(prepared.transactionInfo) || !isValidBinding(prepared.binding)) {
+                displayError('<?= $escaper->escapeJs(__('Google Pay is not available for this cart right now. Please refresh the page or choose another payment method.')) ?>');
+                return;
+            }
 
-                window.dispatchEvent(new CustomEvent('magewire:loader:start'));
+            let sheet;
 
-                try {
-                    // The order is placed in onPaymentAuthorized(), before the sheet resolves
-                    client.loadPaymentData(createPaymentDataRequest(transactionInfo))
-                        .then(() => {
-                            // The sheet is completed: only now leave the page
-                            navigateTo(pendingRedirectUrl);
-                        })
-                        .catch(error => {
-                            if (error.statusCode !== 'CANCELED') {
-                                displayError('Error with Google Pay: ' + (error.message || 'Unknown error'));
-                            }
-                        })
-                        .finally(() => {
-                            window.dispatchEvent(new CustomEvent('magewire:loader:done'));
-                        });
-                } catch (error) {
+            try {
+                // The order is placed in onPaymentAuthorized(), before the sheet resolves
+                sheet = client.loadPaymentData(createPaymentDataRequest(prepared.transactionInfo));
+            } catch (error) {
+                displayError('Error initiating Google Pay: ' + error.message);
+                return;
+            }
+
+            sheetBinding = prepared.binding;
+            sheetSettled = sheet.then(() => undefined, () => undefined);
+            sheetValidation = Promise.resolve()
+                .then(() => hyvaCheckout.validation.validate())
+                .catch(() => false);
+
+            window.dispatchEvent(new CustomEvent('magewire:loader:start'));
+
+            sheet
+                .then(() => {
+                    // The sheet is completed: only now leave the page
+                    navigateTo(pendingRedirectUrl);
+                })
+                .catch(error => {
+                    if (error.statusCode !== 'CANCELED') {
+                        displayError('Error with Google Pay: ' + (error.message || 'Unknown error'));
+                    }
+                })
+                .finally(() => {
                     window.dispatchEvent(new CustomEvent('magewire:loader:done'));
-                    displayError('Error initiating Google Pay: ' + error.message);
-                }
-            }).catch(exception => {
-                displayError('Unable to validate checkout information');
-            });
+                });
         }
 
         <?php

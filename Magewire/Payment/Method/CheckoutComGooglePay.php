@@ -57,6 +57,24 @@ class CheckoutComGooglePay extends Component
     public string $placeOrderRedirectUrl = '';
 
     /**
+     * Google Pay TransactionInfo of the current quote, built on the server at the end of every request
+     *
+     * Read by the script when the button is clicked, so the sheet opens in the click itself without a round trip
+     * (which would lose the browser's user activation). Browser-writable like every public property, so it only
+     * informs the script: the server checks the binding sent back with the authorization.
+     *
+     * @var array
+     */
+    public array $transactionInfo = [];
+
+    /**
+     * Binding of transactionInfo to the quote (signed quote, currency, total), sent back with the authorization
+     *
+     * @var array
+     */
+    public array $transactionBinding = [];
+
+    /**
      * Google Pay session storage constants
      */
     public const PAYMENT_TOKEN = 'checkout_com_google_pay_token';
@@ -108,6 +126,36 @@ class CheckoutComGooglePay extends Component
     public function boot(): void
     {
         $this->setCartDetails();
+        $this->prepareTransaction();
+    }
+
+    /**
+     * Refresh the transaction info at the end of every request (after refreshes on checkout events, after
+     * placeOrder()), so the script always holds the current total
+     *
+     * @return void
+     */
+    public function dehydrate(): void
+    {
+        $this->prepareTransaction();
+    }
+
+    /**
+     * Build the transaction info and its binding from the current quote
+     *
+     * @return void
+     */
+    private function prepareTransaction(): void
+    {
+        try {
+            $quote = $this->checkoutSession->getQuote();
+            $this->transactionInfo = $this->transactionInfoProvider->get($quote);
+            $this->transactionBinding = $this->transactionInfoProvider->getBinding($quote);
+        } catch (Throwable $e) {
+            $this->logger->error('Checkout.com Google Pay: transaction info failed', ['exception' => $e]);
+            $this->transactionInfo = [];
+            $this->transactionBinding = [];
+        }
     }
 
     /**
@@ -136,16 +184,19 @@ class CheckoutComGooglePay extends Component
      * Place order and handle redirection
      *
      * Only places the order when the quote is paid with this wallet and a wallet token was set in this session;
-     * the token is single use and is removed after the attempt.
+     * the token is single use and is removed after the attempt. The binding the sheet was built with must still
+     * match the current quote (same quote, currency and total); otherwise the shopper is asked to try again with
+     * the new total and nothing is charged.
      *
      * Returns the outcome to the wallet script, which completes the payment sheet with success only when the
      * order was placed, and only then navigates to the returned URL. The component never redirects itself:
      * Magewire applies a redirect effect before it resolves the method's promise, which could navigate away
      * before the sheet is completed. A failure is also shown to the shopper as an error message.
      *
-     * @return array{success: bool, redirectUrl?: string, message?: string}
+     * @param array $binding the transactionBinding the payment sheet was built with
+     * @return array{success: bool, redirectUrl?: string, message?: string, retry?: bool}
      */
-    public function placeOrder(): array
+    public function placeOrder(array $binding = []): array
     {
         $this->placeOrderOutcome = 'failure';
         $this->placeOrderRedirectUrl = '';
@@ -156,6 +207,15 @@ class CheckoutComGooglePay extends Component
         ) {
             $this->dispatchErrorMessage(__('Please select Google Pay and authorize the payment again.'));
             return ['success' => false];
+        }
+
+        if (!$this->transactionInfoProvider->matchesBinding($quote, $binding)) {
+            /** @noinspection PhpUndefinedMethodInspection */
+            $this->checkoutSession->unsetData(self::PAYMENT_TOKEN);
+            $message = __('Your order total changed. Please close Google Pay, check the new total and try again.');
+            $this->dispatchErrorMessage($message);
+
+            return ['success' => false, 'retry' => true, 'message' => (string)$message];
         }
 
         try {

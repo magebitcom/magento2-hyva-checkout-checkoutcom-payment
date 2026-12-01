@@ -10,6 +10,8 @@ declare(strict_types=1);
 namespace Magebit\CheckoutComPayment\Model\GooglePay;
 
 use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Framework\App\DeploymentConfig;
+use Magento\Framework\Config\ConfigOptionsListConstants;
 use Magento\Quote\Api\Data\CartInterface;
 use Magento\Quote\Model\Quote;
 use Magento\Store\Model\ScopeInterface;
@@ -24,6 +26,10 @@ use Magento\Store\Model\ScopeInterface;
  *
  * The acquirer country is `payment/checkoutcom_google_pay/acquirer_country`; checkoutcom/magento2 has no such
  * setting, so when it is empty the store's default country (`general/country/default`) is used.
+ *
+ * The binding (getBinding()) ties a payment sheet to the quote it was built for: the quote (signed with the
+ * deployment's crypt key, so the browser never sees the quote id), the currency and the total. The browser sends it
+ * back with the authorized payment, and the order is only placed when the current quote still matches it.
  */
 class TransactionInfoProvider
 {
@@ -49,10 +55,63 @@ class TransactionInfoProvider
 
     /**
      * @param ScopeConfigInterface $scopeConfig
+     * @param DeploymentConfig $deploymentConfig
      */
     public function __construct(
-        private readonly ScopeConfigInterface $scopeConfig
+        private readonly ScopeConfigInterface $scopeConfig,
+        private readonly DeploymentConfig $deploymentConfig
     ) {
+    }
+
+    /**
+     * Get the binding of a payment sheet built for the quote: signed quote, currency and total
+     *
+     * @param CartInterface|Quote $quote
+     * @return array{quote: string, currency: string, total: string}
+     */
+    public function getBinding(CartInterface $quote): array
+    {
+        return [
+            'quote' => hash_hmac('sha256', 'googlepay-quote|' . (int)$quote->getId(), $this->getSecret()),
+            'currency' => (string)$quote->getQuoteCurrencyCode(),
+            'total' => $this->formatPrice(max(0.0, (float)$quote->getGrandTotal())),
+        ];
+    }
+
+    /**
+     * Whether a binding sent back by the browser still matches the quote
+     *
+     * @param CartInterface|Quote $quote
+     * @param mixed $binding
+     * @return bool
+     */
+    public function matchesBinding(CartInterface $quote, mixed $binding): bool
+    {
+        if (!is_array($binding)
+            || !is_string($binding['quote'] ?? null)
+            || !is_string($binding['currency'] ?? null)
+            || !is_string($binding['total'] ?? null)
+        ) {
+            return false;
+        }
+
+        $expected = $this->getBinding($quote);
+
+        return hash_equals($expected['quote'], $binding['quote'])
+            && $binding['currency'] === $expected['currency']
+            && $binding['total'] === $expected['total'];
+    }
+
+    /**
+     * Get the secret the quote binding is signed with
+     *
+     * @return string
+     */
+    private function getSecret(): string
+    {
+        $key = (string)$this->deploymentConfig->get(ConfigOptionsListConstants::CONFIG_PATH_CRYPT_KEY);
+
+        return $key !== '' ? $key : 'magebit-checkoutcom-googlepay';
     }
 
     /**
