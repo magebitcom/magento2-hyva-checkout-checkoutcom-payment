@@ -174,6 +174,40 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_SUCCESS, $this->poll()->outcome);
     }
 
+    public function testExpiryWinsOverAConfiguredPendingSuccessStateInTheSamePoll(): void
+    {
+        $this->additionalSuccessStates = ['payment_pending'];
+        $order = $this->createOrder();
+        $this->resolver->method('resolve')->willReturn($order);
+        $this->webhooks = [
+            $this->webhook('payment_pending', []),
+            $this->webhook('payment_expired', []),
+        ];
+        $this->restorer->expects($this->once())->method('restore')->with(self::QUOTE_ID, $order);
+
+        $component = $this->poll();
+
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_DECLINED, $component->outcome);
+        $this->assertSame(['https://shop.test/hyva_checkout/index'], $component->redirects);
+    }
+
+    public function testConfiguredPendingSuccessStateCountsWhenNothingDefinitiveArrived(): void
+    {
+        $this->additionalSuccessStates = ['payment_pending'];
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->webhooks = [$this->webhook('payment_pending', [])];
+
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_SUCCESS, $this->poll()->outcome);
+    }
+
+    public function testCapturedEventWithoutResponseCodeIsASuccess(): void
+    {
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->webhooks = [$this->webhook('payment_captured', [])];
+
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_SUCCESS, $this->poll()->outcome);
+    }
+
     public function testNothingToWaitFor(): void
     {
         $this->resolver->method('resolve')->willReturn(null);

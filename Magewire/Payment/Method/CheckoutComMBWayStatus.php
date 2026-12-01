@@ -72,6 +72,14 @@ class CheckoutComMBWayStatus extends Component
     ];
 
     /**
+     * Webhook event types of a payment that succeeded
+     */
+    private const SUCCESS_EVENT_TYPES = [
+        'payment_approved',
+        'payment_captured',
+    ];
+
+    /**
      * Webhook event types after which the payment can no longer succeed
      *
      * The failed-payment events of checkoutcom/magento2 (WebhookInterface::FAILED_PAYMENT_EVENTS, including the
@@ -356,12 +364,18 @@ class CheckoutComMBWayStatus extends Component
     /**
      * Determine the most definitive payment status from all events
      *
+     * Definitive outcomes decide first: a success (response code 10000, payment approved or captured) and
+     * then a failure (a decline code or a terminal event such as an expiry). An admin-configured additional
+     * success state (e.g. payment_pending) only counts when no definitive event arrived, so a pending event
+     * can never win over an expiry or decline polled at the same time.
+     *
      * @param array[] $events
      * @return array{state: string, summary: string|null} state is OUTCOME_SUCCESS, OUTCOME_DECLINED or ''
      */
     private function getPaymentStatus(array $events): array
     {
         $hasSuccess = false;
+        $hasAdditionalSuccess = false;
         $hasFailure = false;
         $summary = null;
 
@@ -372,9 +386,14 @@ class CheckoutComMBWayStatus extends Component
             $responseCode = $eventData['response_code'] ?? $eventData['data']['response_code'] ?? null;
             $responseSummary = $eventData['response_summary'] ?? $eventData['data']['response_summary'] ?? null;
 
-            // Definitive success (response code 10000) or an admin-configured additional success event
-            if ((int)$responseCode === self::SUCCESS_CODE || $this->isEventInAdditionalSuccessStates($eventType)) {
+            // Definitive success: response code 10000, or the payment was approved or captured
+            if ((int)$responseCode === self::SUCCESS_CODE || in_array($eventType, self::SUCCESS_EVENT_TYPES, true)) {
                 $hasSuccess = true;
+            }
+
+            // Admin-configured additional success event: only used when nothing definitive arrived
+            if ($this->isEventInAdditionalSuccessStates($eventType)) {
+                $hasAdditionalSuccess = true;
             }
 
             // Definitive failure: a decline code, or an event after which the payment can no longer succeed
@@ -391,7 +410,11 @@ class CheckoutComMBWayStatus extends Component
             return ['state' => self::OUTCOME_SUCCESS, 'summary' => null];
         }
 
-        return ['state' => $hasFailure ? self::OUTCOME_DECLINED : '', 'summary' => $summary];
+        if ($hasFailure) {
+            return ['state' => self::OUTCOME_DECLINED, 'summary' => $summary];
+        }
+
+        return ['state' => $hasAdditionalSuccess ? self::OUTCOME_SUCCESS : '', 'summary' => null];
     }
 
     /**
