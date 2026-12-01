@@ -9,8 +9,7 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Controller\Onepage;
 
-use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComMBWayStatus;
-use Magento\Checkout\Model\Session as CheckoutSession;
+use Magebit\CheckoutComPayment\Model\Order\MbWayOrderResolver;
 use Magento\Framework\App\Action\HttpGetActionInterface;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Controller\Result\RedirectFactory;
@@ -22,26 +21,23 @@ class Status implements HttpGetActionInterface
     /**
      * @param PageFactory $resultPageFactory
      * @param RedirectFactory $resultRedirectFactory
-     * @param CheckoutSession $checkoutSession
+     * @param MbWayOrderResolver $orderResolver
      */
     public function __construct(
         private readonly PageFactory $resultPageFactory,
         private readonly RedirectFactory $resultRedirectFactory,
-        private readonly CheckoutSession $checkoutSession
+        private readonly MbWayOrderResolver $orderResolver
     ) {
     }
 
     /**
-     * Show payment status page, only for the order placed in this checkout session
+     * Show payment status page, only for the MB WAY order placed in this checkout session
      *
      * @return Page|Redirect
      */
     public function execute(): Page|Redirect
     {
-        $order = $this->checkoutSession->getLastRealOrder();
-        $payment = $order->getEntityId() ? $order->getPayment() : null;
-
-        if (!$payment || $payment->getMethod() !== CheckoutComMBWayStatus::METHOD_CODE) {
+        if ($this->orderResolver->resolve() === null) {
             return $this->resultRedirectFactory->create()->setPath('checkout/cart');
         }
 

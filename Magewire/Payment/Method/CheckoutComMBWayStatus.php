@@ -16,6 +16,7 @@ use Magento\Framework\Message\ManagerInterface;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
 use Magento\Framework\UrlInterface;
 use Magento\Sales\Api\Data\OrderInterface;
+use Magebit\CheckoutComPayment\Model\Order\MbWayOrderResolver;
 use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
 use Magewirephp\Magewire\Component;
 use Psr\Log\LoggerInterface;
@@ -29,11 +30,6 @@ use Psr\Log\LoggerInterface;
  */
 class CheckoutComMBWayStatus extends Component
 {
-    /**
-     * Payment method code of the orders this page reports on
-     */
-    public const METHOD_CODE = 'checkoutcom_apm';
-
     /**
      * Gateway response code of a successful payment
      */
@@ -65,6 +61,7 @@ class CheckoutComMBWayStatus extends Component
      * @param Config $config
      * @param ResourceConnection $resourceConnection
      * @param UrlInterface $urlBuilder
+     * @param MbWayOrderResolver $orderResolver
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
@@ -74,6 +71,7 @@ class CheckoutComMBWayStatus extends Component
         private readonly Config $config,
         private readonly ResourceConnection $resourceConnection,
         private readonly UrlInterface $urlBuilder,
+        private readonly MbWayOrderResolver $orderResolver,
     ) {
     }
 
@@ -91,7 +89,7 @@ class CheckoutComMBWayStatus extends Component
         $order = null;
 
         try {
-            $order = $this->getSessionOrder();
+            $order = $this->orderResolver->resolve();
 
             if ($order === null) {
                 $this->stopPolling();
@@ -146,28 +144,6 @@ class CheckoutComMBWayStatus extends Component
     private function stopPolling(): void
     {
         $this->isPolling = false;
-    }
-
-    /**
-     * Get the last order placed in this checkout session, if it was paid with an alternative payment method
-     *
-     * @return OrderInterface|null
-     */
-    private function getSessionOrder(): ?OrderInterface
-    {
-        $order = $this->checkoutSession->getLastRealOrder();
-
-        if (!$order->getEntityId() || !$order->getIncrementId()) {
-            return null;
-        }
-
-        $payment = $order->getPayment();
-
-        if (!$payment || $payment->getMethod() !== self::METHOD_CODE) {
-            return null;
-        }
-
-        return $order;
     }
 
     /**
