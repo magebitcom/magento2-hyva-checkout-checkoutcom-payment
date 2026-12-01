@@ -12,7 +12,7 @@ namespace Magebit\CheckoutComPayment\Magewire\Payment\Method;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationInterface;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultFactory;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultInterface;
-use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
+use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magewirephp\Magewire\Component\Form;
 use Rakit\Validation\Validator;
@@ -44,12 +44,7 @@ class CheckoutComApm extends Form implements EvaluationInterface
     /**
      * Fields each alternative payment method may store, with the format each value must match
      */
-    public const APM_FIELDS = [
-        'mbway' => [
-            'country_code' => '/^\d{1,3}$/',
-            'number' => '/^\d{1,15}$/',
-        ],
-    ];
+    public const APM_FIELDS = ApmDataValidator::REQUIRED_FIELDS;
 
     /**
      * @var string[]
@@ -63,12 +58,12 @@ class CheckoutComApm extends Form implements EvaluationInterface
     /**
      * @param Validator $validator
      * @param CheckoutSession $checkoutSession
-     * @param Config $config
+     * @param ApmDataValidator $apmDataValidator
      */
     public function __construct(
         Validator $validator,
         private readonly CheckoutSession $checkoutSession,
-        private readonly Config $config,
+        private readonly ApmDataValidator $apmDataValidator,
     ) {
         parent::__construct($validator);
     }
@@ -189,24 +184,16 @@ class CheckoutComApm extends Form implements EvaluationInterface
         }
 
         if ($this->selectedMethod === 'mbway') {
-            if (empty($this->mbwayCountryCode) || empty($this->mbwayPhoneNumber)) {
-                return $resultFactory->createErrorMessageEvent()
-                    ->withCustomEvent('payment:method:error')
-                    ->withMessage('Please complete all required fields for MB WAY payment.');
-            }
+            // Same rules the place-order service applies to the data it sends to Checkout.com
+            $error = $this->apmDataValidator->validate('mbway', [
+                'country_code' => $this->mbwayCountryCode,
+                'number' => $this->mbwayPhoneNumber,
+            ]);
 
-            if (!preg_match(self::APM_FIELDS['mbway']['country_code'], $this->mbwayCountryCode)
-                || !preg_match(self::APM_FIELDS['mbway']['number'], $this->mbwayPhoneNumber)
-            ) {
+            if ($error !== null) {
                 return $resultFactory->createErrorMessageEvent()
                     ->withCustomEvent('payment:method:error')
-                    ->withMessage('Please enter a valid country code and phone number using digits only.');
-            }
-
-            if ($this->config->isPhoneValidationEnabled() && !$this->isNumberValid($this->mbwayPhoneNumber)) {
-                return $resultFactory->createErrorMessageEvent()
-                    ->withCustomEvent('payment:method:error')
-                    ->withMessage('Please enter a valid phone number. It should be 9 digits and start with 9.');
+                    ->withMessage((string)$error);
             }
         }
 
@@ -221,6 +208,6 @@ class CheckoutComApm extends Form implements EvaluationInterface
      */
     public function isNumberValid($phoneNumber): bool
     {
-        return strlen($phoneNumber) === 9 && str_starts_with($phoneNumber, '9');
+        return $this->apmDataValidator->isPortuguesePhoneNumber((string)$phoneNumber);
     }
 }

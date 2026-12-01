@@ -27,6 +27,7 @@ use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApplePay;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComCard;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComGooglePay;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComVault;
+use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
 use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
 use Magento\Checkout\Model\Session;
 use Magento\Framework\App\Config\ScopeConfigInterface;
@@ -84,6 +85,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * @param MessageManagerInterface $messageManager
      * @param CartManagementInterface $cartManagement
      * @param AttemptQuoteRestorer $quoteRestorer
+     * @param ApmDataValidator $apmDataValidator
      * @param AbstractOrderData|null $orderData
      */
     public function __construct(
@@ -105,6 +107,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         private readonly MessageManagerInterface $messageManager,
         CartManagementInterface $cartManagement,
         private readonly AttemptQuoteRestorer $quoteRestorer,
+        private readonly ApmDataValidator $apmDataValidator,
         AbstractOrderData $orderData = null
     ) {
         parent::__construct($cartManagement, $orderData);
@@ -160,7 +163,14 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                 $data['methodId'] = $method;
             }
 
-            if ($data !== null && !$this->isEmptyCardToken($data)) {
+            // The exact APM data sent to Checkout.com must be complete and valid before any order is reserved
+            $apmError = $data !== null && $method === 'checkoutcom_apm'
+                ? $this->apmDataValidator->validate((string)$data['source'], $data)
+                : null;
+
+            if ($apmError !== null) {
+                $message = $apmError;
+            } elseif ($data !== null && !$this->isEmptyCardToken($data)) {
                 // Reserved an order
                 /** @var string $reservedOrderId */
                 $reservedOrderId = $this->config->isPaymentWithPaymentFirst() ? $this->quoteHandler->getReference($quote) : null;
@@ -461,7 +471,8 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * Get alternative payment method data
      *
      * Only the fields allowed for the selected method are taken from the session, so they can never replace
-     * source, methodId or anything else in the payment request.
+     * source, methodId or anything else in the payment request. Their values are not checked here: the
+     * place-order service validates them with ApmDataValidator and refuses the payment when they are invalid.
      *
      * @return array|null null when no known alternative payment method is selected
      */
@@ -481,10 +492,10 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             'source' => $selectedApm
         ];
 
-        foreach (CheckoutComApm::APM_FIELDS[$selectedApm] as $field => $pattern) {
+        foreach (array_keys(CheckoutComApm::APM_FIELDS[$selectedApm]) as $field) {
             $value = $methodData[$field] ?? null;
 
-            if (is_string($value) && preg_match($pattern, $value)) {
+            if (is_string($value)) {
                 $data[$field] = $value;
             }
         }
