@@ -20,7 +20,6 @@ use CheckoutCom\Magento2\Model\Service\OrderHandlerService;
 use CheckoutCom\Magento2\Model\Service\OrderStatusHandlerService;
 use CheckoutCom\Magento2\Model\Service\PaymentErrorHandlerService;
 use CheckoutCom\Magento2\Model\Service\QuoteHandlerService;
-use Exception;
 use Hyva\Checkout\Model\Magewire\Payment\AbstractOrderData;
 use Hyva\Checkout\Model\Magewire\Payment\AbstractPlaceOrderService;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApm;
@@ -28,6 +27,7 @@ use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApplePay;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComCard;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComGooglePay;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComVault;
+use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
 use Magento\Checkout\Model\Session;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Exception\LocalizedException;
@@ -37,6 +37,7 @@ use Magento\Quote\Api\CartManagementInterface;
 use Magento\Quote\Api\Data\CartInterface;
 use Magento\Quote\Model\Quote;
 use Magento\Sales\Api\OrderRepositoryInterface;
+use Magento\Sales\Model\Order;
 use Magento\Store\Model\ScopeInterface;
 use Magento\Store\Model\StoreManagerInterface;
 
@@ -58,6 +59,13 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     private bool $disableRedirect = false;
 
     /**
+     * Whether the failed-payment cleanup already ran for the current place-order attempt
+     *
+     * @var bool
+     */
+    private bool $isAttemptCleanedUp = false;
+
+    /**
      * @param StoreManagerInterface $storeManager
      * @param ScopeConfigInterface $scopeConfig
      * @param QuoteHandlerService $quoteHandler
@@ -75,6 +83,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * @param Config $config
      * @param MessageManagerInterface $messageManager
      * @param CartManagementInterface $cartManagement
+     * @param AttemptQuoteRestorer $quoteRestorer
      * @param AbstractOrderData|null $orderData
      */
     public function __construct(
@@ -95,6 +104,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         private readonly Config $config,
         private readonly MessageManagerInterface $messageManager,
         CartManagementInterface $cartManagement,
+        private readonly AttemptQuoteRestorer $quoteRestorer,
         AbstractOrderData $orderData = null
     ) {
         parent::__construct($cartManagement, $orderData);
@@ -117,6 +127,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         $success = false;
         $log = true;
         $order = null;
+        $this->isAttemptCleanedUp = false;
 
         try {
             $method = $quote->getPayment()->getMethod();
@@ -243,13 +254,8 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                             }
                         }
 
-                        // Restore the quote
-                        $this->session->restoreQuote();
-
-                        // Handle order on failed payment
-                        if ($this->config->isPaymentWithOrderFirst()) {
-                            $this->orderStatusHandler->handleFailedPayment($order);
-                        }
+                        // Give the cart back and handle the order this attempt created
+                        $this->cleanupFailedAttempt($quote, $order);
                     }
                 } else {
                     // Payment failed
@@ -271,21 +277,15 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             $this->logger->write($e->getMessage());
 
             try {
-                $this->session->restoreQuote();
-                if ($this->config->isPaymentWithOrderFirst() && $this->orderHandler->isOrder($order)) {
-                    $this->orderStatusHandler->handleFailedPayment($order);
-                }
+                $this->cleanupFailedAttempt($quote, $order);
             } catch (Throwable $cleanupException) {
+                // The shopper still gets the payment failure below; the cleanup is not retried
                 $this->psrLogger->critical('Checkout.com: failed payment could not be cleaned up', [
-                    'order_increment' => $order?->getIncrementId(),
+                    'quote_id' => $quote->getId(),
+                    'order_increment' => $this->orderHandler->isOrder($order) ? $order->getIncrementId() : null,
                     'payment_error' => $e->getMessage(),
                     'cleanup_error' => $cleanupException->getMessage(),
                 ]);
-
-                throw new LocalizedException(
-                    __('The transaction could not be processed.'),
-                    $cleanupException instanceof Exception ? $cleanupException : null
-                );
             }
         } finally {
             if ($log) {
@@ -309,6 +309,65 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         }
 
         return 1;
+    }
+
+    /**
+     * Clean up after a failed payment attempt: give the shopper their cart back and handle the attempt's order
+     *
+     * Acts only on the quote being paid for and on the order this attempt created. When no order was created,
+     * the quote is still the shopper's active cart and is left as it is; the session's last order (which may be
+     * an earlier, successful purchase) is never touched. Runs at most once per attempt, even when it fails.
+     *
+     * @param Quote $quote
+     * @param mixed $order the order this attempt created, if any
+     * @return void
+     * @throws LocalizedException
+     */
+    private function cleanupFailedAttempt(Quote $quote, $order): void
+    {
+        if ($this->isAttemptCleanedUp) {
+            return;
+        }
+
+        $this->isAttemptCleanedUp = true;
+
+        if (!$this->orderHandler->isOrder($order)) {
+            // The error may have occurred after the order was placed but before it was returned
+            $order = $this->findAttemptOrder($quote);
+        }
+
+        if ($order === null) {
+            return;
+        }
+
+        $this->quoteRestorer->restore((int)$order->getQuoteId(), $order);
+
+        if ($this->config->isPaymentWithOrderFirst()) {
+            $this->orderStatusHandler->handleFailedPayment($order);
+        }
+    }
+
+    /**
+     * Find the order placed from the quote under the order number reserved for this attempt
+     *
+     * @param Quote $quote
+     * @return Order|null
+     */
+    private function findAttemptOrder(Quote $quote): ?Order
+    {
+        $reservedOrderId = (string)$quote->getReservedOrderId();
+
+        if ($reservedOrderId === '' || !$quote->getId()) {
+            return null;
+        }
+
+        $order = $this->orderHandler->getOrder([
+            'increment_id' => $reservedOrderId,
+            'quote_id' => (int)$quote->getId(),
+            'store_id' => (int)$quote->getStoreId(),
+        ]);
+
+        return $this->orderHandler->isOrder($order) ? $order : null;
     }
 
     /**

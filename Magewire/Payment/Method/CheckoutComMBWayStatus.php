@@ -17,6 +17,7 @@ use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
 use Magento\Framework\UrlInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 use Magebit\CheckoutComPayment\Model\Order\MbWayOrderResolver;
+use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
 use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
 use Magewirephp\Magewire\Component;
 use Psr\Log\LoggerInterface;
@@ -62,6 +63,7 @@ class CheckoutComMBWayStatus extends Component
      * @param ResourceConnection $resourceConnection
      * @param UrlInterface $urlBuilder
      * @param MbWayOrderResolver $orderResolver
+     * @param AttemptQuoteRestorer $quoteRestorer
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
@@ -72,6 +74,7 @@ class CheckoutComMBWayStatus extends Component
         private readonly ResourceConnection $resourceConnection,
         private readonly UrlInterface $urlBuilder,
         private readonly MbWayOrderResolver $orderResolver,
+        private readonly AttemptQuoteRestorer $quoteRestorer,
     ) {
     }
 
@@ -124,7 +127,7 @@ class CheckoutComMBWayStatus extends Component
 
             // Determine the most definitive status from all events
             if (!empty($allEvents)) {
-                $this->handleMultipleWebhookEvents($allEvents);
+                $this->handleMultipleWebhookEvents($order, $allEvents);
             }
         } catch (Exception $e) {
             $this->logger->error('Error checking order status via webhooks', [
@@ -200,10 +203,11 @@ class CheckoutComMBWayStatus extends Component
     /**
      * Handle multiple webhook events and determine the most definitive status
      *
+     * @param OrderInterface $order
      * @param array $allEvents
      * @return void
      */
-    private function handleMultipleWebhookEvents(array $allEvents): void
+    private function handleMultipleWebhookEvents(OrderInterface $order, array $allEvents): void
     {
         $hasSuccessCode = false;
         $hasFailureCode = false;
@@ -243,7 +247,8 @@ class CheckoutComMBWayStatus extends Component
         }
 
         if ($hasFailureCode) {
-            $this->checkoutSession->restoreQuote();
+            // Give back the cart of this order only, never the quote of another order of the session
+            $this->quoteRestorer->restore((int)$order->getQuoteId(), $order);
             $this->messageManager->addErrorMessage(
                 __('Your payment was declined. Reason: %1', $lastResponseSummary)
             );
