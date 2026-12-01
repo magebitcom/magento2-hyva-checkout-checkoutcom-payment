@@ -11,6 +11,12 @@
         <section id="payment">
             <group id="checkoutcom">
                 <group id="checkoutcom_apm">
+                    <field id="mbway_enabled" translate="label comment" type="select" sortOrder="44" showInDefault="1" showInWebsite="1" showInStore="1">
+                        <label>Enable MB WAY</label>
+                        <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
+                        <config_path>payment/checkoutcom_apm/mbway_enabled</config_path>
+                        <comment>Offer MB WAY (EUR, billing country Portugal) with the alternative payments method, also when it is the only alternative payment. MB WAY must be enabled on your Checkout.com account.</comment>
+                    </field>
                     <field id="mb_pay_phone_validation" translate="label" type="select" sortOrder="45" showInDefault="1" showInWebsite="1" showInStore="0">
                         <label>Enable MB WAY Phone Validation</label>
                         <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>

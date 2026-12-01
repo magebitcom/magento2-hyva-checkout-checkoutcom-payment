@@ -13,6 +13,7 @@ use Hyva\Checkout\Model\Magewire\Component\EvaluationInterface;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultFactory;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultInterface;
 use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
+use Magebit\CheckoutComPayment\Model\Apm\MbWayAvailability;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magewirephp\Magewire\Component\Form;
 use Rakit\Validation\Validator;
@@ -59,11 +60,13 @@ class CheckoutComApm extends Form implements EvaluationInterface
      * @param Validator $validator
      * @param CheckoutSession $checkoutSession
      * @param ApmDataValidator $apmDataValidator
+     * @param MbWayAvailability $mbWayAvailability
      */
     public function __construct(
         Validator $validator,
         private readonly CheckoutSession $checkoutSession,
         private readonly ApmDataValidator $apmDataValidator,
+        private readonly MbWayAvailability $mbWayAvailability,
     ) {
         parent::__construct($validator);
     }
@@ -155,16 +158,20 @@ class CheckoutComApm extends Form implements EvaluationInterface
     }
 
     /**
-     * Get available APM methods
+     * Get the APMs available for the current quote
      *
      * @return string[]
      */
     public function getAvailableApmMethods(): array
     {
-        return [
-            'mbway' => 'MB WAY',
-            // other APMs would be listed here
-        ];
+        $methods = [];
+
+        if ($this->mbWayAvailability->isAvailable($this->checkoutSession->getQuote())) {
+            $methods['mbway'] = 'MB WAY';
+        }
+
+        // other APMs would be listed here
+        return $methods;
     }
 
     /**
