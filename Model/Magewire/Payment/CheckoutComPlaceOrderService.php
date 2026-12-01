@@ -228,7 +228,8 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * Request the payment and, when the gateway accepts it, complete and save the order
      *
      * @param Quote $quote
-     * @param Order|null $order the order created before the payment (order-first mode)
+     * @param mixed $order the order created before the payment (order-first mode); set to the order created
+     *                     after the payment was accepted (payment-first mode), so that a later failure sees it
      * @param array $data
      * @param string $reservedOrderId the reserved order number (payment-first mode)
      * @param Phrase|string|null $failure set to the message for the shopper when the gateway refuses the payment
@@ -237,12 +238,12 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      */
     private function processPayment(
         Quote $quote,
-        ?Order $order,
+        &$order,
         array $data,
         string $reservedOrderId,
         Phrase|string|null &$failure
     ): ?Order {
-        $paymentFirst = $order === null;
+        $paymentFirst = !$this->orderHandler->isOrder($order);
 
         // Init values to request payment
         $amount = (float)($paymentFirst ? $quote->getGrandTotal() : $order->getGrandTotal());
