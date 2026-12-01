@@ -1,0 +1,90 @@
+<?php
+/**
+ * @copyright Copyright (c) 2025 Magebit, Ltd. (https://magebit.com/)
+ * @author    Magebit <info@magebit.com>
+ * @license   MIT
+ */
+
+declare(strict_types=1);
+
+namespace Magebit\CheckoutComPayment\Test\Unit\Model\Quote;
+
+use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
+use Magebit\CheckoutComPayment\Test\Unit\Stub\CheckoutSessionStub;
+use Magento\Framework\Event\ManagerInterface;
+use Magento\Quote\Api\CartRepositoryInterface;
+use Magento\Quote\Model\Quote;
+use Magento\Sales\Model\Order;
+use PHPUnit\Framework\TestCase;
+
+class AttemptQuoteRestorerTest extends TestCase
+{
+    public function testReactivatesOnlyTheGivenInactiveQuote(): void
+    {
+        $quote = $this->createQuote(7, false);
+        $quote->expects($this->once())->method('setIsActive')->with(1)->willReturnSelf();
+        $quote->expects($this->once())->method('setReservedOrderId')->with(null)->willReturnSelf();
+
+        $repository = $this->createMock(CartRepositoryInterface::class);
+        $repository->expects($this->once())->method('get')->with(7)->willReturn($quote);
+        $repository->expects($this->once())->method('save')->with($quote);
+
+        $order = $this->createMock(Order::class);
+        $order->method('getQuoteId')->willReturn(7);
+
+        $events = $this->createMock(ManagerInterface::class);
+        $events->expects($this->once())->method('dispatch')
+            ->with('restore_quote', ['order' => $order, 'quote' => $quote]);
+
+        $session = new CheckoutSessionStub(['last_real_order_id' => '000000042']);
+        $restorer = new AttemptQuoteRestorer($repository, $session, $events);
+
+        $this->assertTrue($restorer->restore(7, $order));
+        $this->assertSame($quote, $session->replacedQuote);
+        $this->assertArrayNotHasKey('last_real_order_id', $session->values);
+        $this->assertSame(0, $session->restoreQuoteCalls);
+    }
+
+    public function testLeavesAnActiveQuoteAlone(): void
+    {
+        $quote = $this->createQuote(7, true);
+        $quote->expects($this->never())->method('setIsActive');
+
+        $repository = $this->createMock(CartRepositoryInterface::class);
+        $repository->method('get')->willReturn($quote);
+        $repository->expects($this->never())->method('save');
+
+        $session = new CheckoutSessionStub();
+        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+
+        $this->assertFalse($restorer->restore(7));
+        $this->assertNull($session->replacedQuote);
+    }
+
+    public function testRefusesAQuoteThatIsNotTheOrdersQuote(): void
+    {
+        $repository = $this->createMock(CartRepositoryInterface::class);
+        $repository->expects($this->never())->method('get');
+
+        $order = $this->createMock(Order::class);
+        $order->method('getQuoteId')->willReturn(8);
+
+        $restorer = new AttemptQuoteRestorer(
+            $repository,
+            new CheckoutSessionStub(),
+            $this->createMock(ManagerInterface::class)
+        );
+
+        $this->assertFalse($restorer->restore(7, $order));
+        $this->assertFalse($restorer->restore(0));
+    }
+
+    private function createQuote(int $id, bool $isActive): Quote
+    {
+        $quote = $this->createMock(Quote::class);
+        $quote->method('getId')->willReturn($id);
+        $quote->method('getIsActive')->willReturn($isActive);
+
+        return $quote;
+    }
+}
