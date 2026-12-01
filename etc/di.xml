@@ -21,4 +21,16 @@
         <plugin name="magebit_checkoutcom_reconcile_payment_attempt"
                 type="Magebit\CheckoutComPayment\Plugin\Webhook\ReconcilePaymentAttemptPlugin"/>
     </type>
+    <type name="Magento\Framework\Console\CommandListInterface">
+        <arguments>
+            <argument name="commands" xsi:type="array">
+                <item name="magebit_checkoutcom_attempt_reconcile" xsi:type="object">Magebit\CheckoutComPayment\Console\Command\ReconcileAttemptCommand</item>
+            </argument>
+        </arguments>
+    </type>
+    <type name="Magebit\CheckoutComPayment\Console\Command\ReconcileAttemptCommand">
+        <arguments>
+            <argument name="maintenance" xsi:type="object">Magebit\CheckoutComPayment\Model\Attempt\AttemptMaintenance\Proxy</argument>
+        </arguments>
+    </type>
 </config>
