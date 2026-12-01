@@ -295,7 +295,7 @@ class CheckoutComMBWayStatus extends Component
     /**
      * Get the Checkout.com payment id the gateway stored on the order's payment
      *
-     * checkoutcom/magento2 keeps it in the payment's additional information under transaction_info.id
+     * The checkoutcom/magento2 module keeps it in the payment's additional information under transaction_info.id
      * (Utilities::setPaymentData()).
      *
      * @param OrderInterface $order

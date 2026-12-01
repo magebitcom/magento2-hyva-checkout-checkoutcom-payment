@@ -371,6 +371,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             $log();
         } catch (Throwable) {
             // Diagnostics only: the payment outcome is already decided and must not change because of the log
+            return;
         }
     }
 
