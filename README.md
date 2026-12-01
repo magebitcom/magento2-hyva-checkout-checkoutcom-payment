@@ -93,8 +93,14 @@ Option to adjust interval at which customer waiting page will look for webhook u
 The waiting page stops polling and sends the customer back to the checkout with a message when Checkout.com reports a
 decline (a response code of 20000 or more) or a terminal event (`payment_declined`, `payment_expired`,
 `payment_canceled`, `payment_voided`, `payment_capture_declined`, `payment_authentication_failed`); the cart of that
-order (and only that cart) is restored. When the order is gone (with "Order action on failed payment" set to delete)
-the customer is sent to the cart with a message.
+order (and only that cart) is restored, unless the customer has meanwhile started another cart with items: that cart
+is kept and the customer is told the old order was not paid. When the order is gone (with "Order action on failed
+payment" set to delete) the customer is sent to the cart with a message.
+
+Only webhooks whose reference is the order number and, when the order has a Checkout.com payment id, whose payment id
+(`data.id`) is that id are considered. Captured or approved payments (or response code 10000) and declines or terminal
+events decide first; the configured additional success states (such as `payment_pending`) only count when no such
+event has arrived.
 
 When no outcome arrives within 10 minutes of placing the order, the page stops polling and tells the customer that
 the payment is still awaiting confirmation and that they will receive an email once it is confirmed. The order and
@@ -103,7 +109,8 @@ its cart are left as they are, because the payment can still be approved in the 
 * Payment accepted but the order could not be completed
 
 If Checkout.com accepts a payment but the order cannot be saved afterwards, the module does not void or refund the
-payment and does not restore the cart. It logs a critical entry ("payment accepted but the order failed") with the
+payment and does not restore the cart; the cart is deactivated and the customer starts with a new, empty one, so it
+cannot be paid a second time. It logs a critical entry ("payment accepted but the order failed") with the
 payment id, reference, quote and order, and asks the customer not to pay again and to contact the store with the
 reference. Reconcile such payments in the Checkout.com dashboard.
 
