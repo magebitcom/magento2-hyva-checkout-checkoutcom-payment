@@ -14,32 +14,50 @@ use Exception;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\Message\ManagerInterface;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
+use Magento\Sales\Api\Data\OrderInterface;
 use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
 use Magewirephp\Magewire\Component;
 use Magewirephp\Magewire\Model\Concern\Redirect as RedirectTrait;
 use Psr\Log\LoggerInterface;
 
+/**
+ * MB WAY waiting page: polls the Checkout.com webhooks stored for the order of the current checkout session.
+ *
+ * Every public property and method of a Magewire component can be set or called from the browser, so the
+ * order is always resolved from the checkout session on the server and only `isPolling` and
+ * `checkOrderStatus()` are public.
+ */
 class CheckoutComMBWayStatus extends Component
 {
     use RedirectTrait;
 
-    public string $orderStatus = '';
-    public string $orderIncrement = '';
-    public bool $isPolling = true;
-    public int $successCode = 10000;
-    public array $failedStatuses = [
-        'payment_declined',
-        'payment_expired',
-        'payment_authentication_failed'
-    ];
+    /**
+     * Payment method code of the orders this page reports on
+     */
+    public const METHOD_CODE = 'checkoutcom_apm';
 
-    public array $failedCodes = [
+    /**
+     * Gateway response code of a successful payment
+     */
+    private const SUCCESS_CODE = 10000;
+
+    /**
+     * Gateway response codes of a failed payment
+     */
+    private const FAILED_CODES = [
         20000,
         20017,
         20003,
         20120,
         20019
     ];
+
+    /**
+     * Whether the template keeps polling; browser-writable, so it only ever switches polling on or off
+     *
+     * @var bool
+     */
+    public bool $isPolling = true;
 
     /**
      * @param CheckoutSession $checkoutSession
@@ -60,45 +78,6 @@ class CheckoutComMBWayStatus extends Component
     }
 
     /**
-     * Lifecycle hook called after hydration on subsequent requests
-     *
-     * @return void
-     */
-    public function booted(): void
-    {
-        if ($this->isPolling && empty($this->orderIncrement)) {
-            $this->ensureOrderIncrement();
-        }
-    }
-
-    /**
-     * Stop polling
-     *
-     * @return void
-     */
-    public function stopPolling(): void
-    {
-        $this->isPolling = false;
-    }
-
-    /**
-     * Ensure order increment is set by retrieving it if needed
-     *
-     * @return void
-     */
-    public function ensureOrderIncrement(): void
-    {
-        if (empty($this->orderIncrement)) {
-            try {
-                $lastOrder = $this->checkoutSession->getLastRealOrder();
-                $this->orderIncrement = $lastOrder->getIncrementId() ?? '';
-            } catch (\Exception $e) {
-                $this->orderIncrement = '';
-            }
-        }
-    }
-
-    /**
      * Check the current order status through webhook data
      *
      * @return void
@@ -109,15 +88,17 @@ class CheckoutComMBWayStatus extends Component
             return;
         }
 
-        try {
-            $this->ensureOrderIncrement();
+        $order = null;
 
-            if (!$this->orderIncrement) {
+        try {
+            $order = $this->getSessionOrder();
+
+            if ($order === null) {
                 $this->stopPolling();
                 return;
             }
 
-            $matchingWebhooks = $this->getWebhooksForOrder($this->orderIncrement);
+            $matchingWebhooks = $this->getWebhooksForOrder($order);
 
             if (empty($matchingWebhooks)) {
                 return;
@@ -149,7 +130,7 @@ class CheckoutComMBWayStatus extends Component
             }
         } catch (Exception $e) {
             $this->logger->error('Error checking order status via webhooks', [
-                'order_increment' => $this->orderIncrement ?? 'unknown',
+                'order_increment' => $order?->getIncrementId() ?? 'unknown',
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString()
             ]);
@@ -158,21 +139,57 @@ class CheckoutComMBWayStatus extends Component
     }
 
     /**
-     * Get all webhooks for specific order using direct database query
+     * Stop polling
      *
-     * @param string $orderIncrement
+     * @return void
+     */
+    private function stopPolling(): void
+    {
+        $this->isPolling = false;
+    }
+
+    /**
+     * Get the last order placed in this checkout session, if it was paid with an alternative payment method
+     *
+     * @return OrderInterface|null
+     */
+    private function getSessionOrder(): ?OrderInterface
+    {
+        $order = $this->checkoutSession->getLastRealOrder();
+
+        if (!$order->getEntityId() || !$order->getIncrementId()) {
+            return null;
+        }
+
+        $payment = $order->getPayment();
+
+        if (!$payment || $payment->getMethod() !== self::METHOD_CODE) {
+            return null;
+        }
+
+        return $order;
+    }
+
+    /**
+     * Get all webhooks stored for the given order
+     *
+     * Looks the webhooks up by the indexed order_id column the Checkout.com module stores them with, and keeps
+     * only the events whose payment reference is the order's increment id.
+     *
+     * @param OrderInterface $order
      * @return array
      */
-    public function getWebhooksForOrder(string $orderIncrement): array
+    private function getWebhooksForOrder(OrderInterface $order): array
     {
+        $orderIncrement = (string)$order->getIncrementId();
+
         try {
             $connection = $this->resourceConnection->getConnection();
             $tableName = $this->resourceConnection->getTableName('checkoutcom_webhooks');
 
-            // Query to find all webhooks where event_data JSON contains the reference
             $select = $connection->select()
-                ->from($tableName, ['id', 'event_type', 'event_data', 'received_at', 'order_id'])
-                ->where('event_data LIKE ?', '%"reference":"' . $orderIncrement . '"%')
+                ->from($tableName, ['id', 'event_type', 'event_data'])
+                ->where('order_id = ?', (int)$order->getEntityId())
                 ->order('id ASC');
 
             $webhooks = $connection->fetchAll($select);
@@ -210,7 +227,7 @@ class CheckoutComMBWayStatus extends Component
      * @param array $allEvents
      * @return void
      */
-    public function handleMultipleWebhookEvents(array $allEvents): void
+    private function handleMultipleWebhookEvents(array $allEvents): void
     {
         $hasSuccessCode = false;
         $hasFailureCode = false;
@@ -228,17 +245,17 @@ class CheckoutComMBWayStatus extends Component
             $lastResponseSummary = $responseSummary;
 
             // Check for definitive success (response code 10000)
-            if ((int)$responseCode === $this->successCode) {
+            if ((int)$responseCode === self::SUCCESS_CODE) {
                 $hasSuccessCode = true;
             }
 
             // Check for definitive failure (response code 20000+ or in failed codes list)
-            if ((int)$responseCode >= 20000 || in_array((int)$responseCode, $this->failedCodes)) {
+            if ((int)$responseCode >= 20000 || in_array((int)$responseCode, self::FAILED_CODES)) {
                 $hasFailureCode = true;
             }
 
             // Check for admin-configured additional success events
-            if ($this->isEventInAdditionalSuccessStates($eventType)) {
+            if ($this->isEventInAdditionalSuccessStates((string)$eventType)) {
                 $hasAdditionalSuccessEvent = true;
             }
         }
@@ -267,7 +284,7 @@ class CheckoutComMBWayStatus extends Component
      * @param string $eventType
      * @return bool
      */
-    public function isEventInAdditionalSuccessStates(string $eventType): bool
+    private function isEventInAdditionalSuccessStates(string $eventType): bool
     {
         $states = $this->config->getMbWayAdditionalSuccessStates();
         return in_array($eventType, $states, true);
