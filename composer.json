@@ -5,7 +5,7 @@
   "type": "magento2-module",
   "require": {
       "magento/framework": "*",
-      "checkoutcom/magento2": "^7.0.0",
+      "checkoutcom/magento2": "^7.6.0",
       "hyva-themes/magento2-compat-module-fallback": "*",
       "hyva-themes/magento2-hyva-checkout": "*"
   },

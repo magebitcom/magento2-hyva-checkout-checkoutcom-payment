@@ -1,5 +1,13 @@
 # CheckoutCom_Magento2 Payment Compatability with Hyvä Checkout
 
+## Requirements
+
+- Magento 2.4 with Hyvä Checkout. The module is developed and tested with Hyvä Checkout 3 and Magewire 3; its Magewire
+  components only use APIs that Magewire 1 also provides.
+- [CheckoutCom_Magento2](https://github.com/checkout/checkout-magento2-plugin) (`checkoutcom/magento2`) 7.6.0 or newer.
+  7.6.0 is the first release whose Apple Pay merchant validation (`checkout_com/applepay/validation`) only calls
+  Apple's Apple Pay gateway hosts; earlier releases post the merchant certificate to any URL given in the request.
+
 ## Installation
 
 1. Install [CheckoutCom_Magento2](https://www.checkout.com/docs/payments/accept-payments/connect-to-an-ecommerce-platform/magento-2)
