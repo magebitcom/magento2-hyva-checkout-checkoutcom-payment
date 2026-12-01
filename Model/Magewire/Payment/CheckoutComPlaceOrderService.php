@@ -28,7 +28,9 @@ use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComCard;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComGooglePay;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComVault;
 use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
+use Magebit\CheckoutComPayment\Model\Payment\PaymentReversal;
 use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
+use Magebit\CheckoutComPayment\Model\Session\PaymentAttempt;
 use Magento\Checkout\Model\Session;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Exception\LocalizedException;
@@ -67,6 +69,13 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     private bool $isAttemptCleanedUp = false;
 
     /**
+     * Payment the gateway accepted in the current place-order attempt: id, status and reference
+     *
+     * @var array|null
+     */
+    private ?array $acceptedPayment = null;
+
+    /**
      * @param StoreManagerInterface $storeManager
      * @param ScopeConfigInterface $scopeConfig
      * @param QuoteHandlerService $quoteHandler
@@ -85,6 +94,8 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * @param CartManagementInterface $cartManagement
      * @param AttemptQuoteRestorer $quoteRestorer
      * @param ApmDataValidator $apmDataValidator
+     * @param PaymentAttempt $paymentAttempt
+     * @param PaymentReversal $paymentReversal
      * @param AbstractOrderData|null $orderData
      */
     public function __construct(
@@ -106,6 +117,8 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         CartManagementInterface $cartManagement,
         private readonly AttemptQuoteRestorer $quoteRestorer,
         private readonly ApmDataValidator $apmDataValidator,
+        private readonly PaymentAttempt $paymentAttempt,
+        private readonly PaymentReversal $paymentReversal,
         AbstractOrderData $orderData = null
     ) {
         parent::__construct($cartManagement, $orderData);
@@ -128,6 +141,12 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         $this->urlRedirect = parent::REDIRECT_PATH;
         $this->errorMessage = null;
         $this->isAttemptCleanedUp = false;
+        $this->acceptedPayment = null;
+
+        // A payment taken for this cart could not be given back after its order failed: never take another
+        if ($this->paymentAttempt->hasUnreconciledPayment((int)$quote->getId())) {
+            $this->refuse($this->getUnreconciledMessage((string)$this->paymentAttempt->get()['reference']));
+        }
 
         $method = (string)$quote->getPayment()->getMethod();
         $data = $this->getPaymentData($method);
@@ -180,6 +199,12 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                 $this->logger->write("Checkout.com API error: " . json_encode($e->error_details ?? []));
             }
             $this->logger->write($e->getMessage());
+
+            if ($this->acceptedPayment !== null) {
+                // Never leave a payment taken without an order: give it back, or stop and ask for help
+                $this->reverseAcceptedPayment($quote, $order, $e);
+                $failure = __('Your order could not be completed, so your payment was cancelled. Please try again.');
+            }
         }
 
         $this->logger->write((string)$failure);
@@ -246,6 +271,9 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             return null;
         }
 
+        // From here on the payment is taken: record it so that it can be reversed if the order fails
+        $this->recordAcceptedPayment($quote, $response, $reference, $data);
+
         // Create an order if processing is payment first
         $order = $order ?? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote);
 
@@ -257,6 +285,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
 
         // Save the order
         $this->orderRepository->save($order);
+        $this->recordPlacedOrder($order);
 
         // MB WAY is confirmed in the shopper's app: wait for it on the status page
         if (($data['source'] ?? null) === 'mbway') {
@@ -269,6 +298,143 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         }
 
         return $order;
+    }
+
+    /**
+     * Record a payment the gateway accepted, in this attempt and in the checkout session, and log it
+     *
+     * @param Quote $quote
+     * @param array $response
+     * @param string $reference
+     * @param array $data
+     * @return void
+     */
+    private function recordAcceptedPayment(Quote $quote, array $response, string $reference, array $data): void
+    {
+        $this->acceptedPayment = [
+            'id' => (string)($response['id'] ?? ''),
+            'status' => (string)($response['status'] ?? ''),
+            'reference' => $reference,
+        ];
+
+        $this->psrLogger->info('Checkout.com: payment accepted', [
+            'payment_id' => $this->acceptedPayment['id'],
+            'status' => $this->acceptedPayment['status'],
+            'reference' => $reference,
+            'quote_id' => $quote->getId(),
+        ]);
+
+        try {
+            $this->paymentAttempt->recordAccepted(
+                $quote,
+                $reference,
+                $this->acceptedPayment['id'],
+                (string)$data['methodId'],
+                isset($data['source']) ? (string)$data['source'] : null
+            );
+        } catch (Throwable $e) {
+            $this->psrLogger->error('Checkout.com: accepted payment could not be recorded in the session', [
+                'payment_id' => $this->acceptedPayment['id'],
+                'quote_id' => $quote->getId(),
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Record the order saved with the accepted payment; never fails the placed order
+     *
+     * @param Order $order
+     * @return void
+     */
+    private function recordPlacedOrder(Order $order): void
+    {
+        try {
+            $this->paymentAttempt->recordPlaced($order);
+        } catch (Throwable $e) {
+            $this->psrLogger->error('Checkout.com: placed order could not be recorded in the session', [
+                'order_increment' => $order->getIncrementId(),
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Void or refund the payment accepted in this attempt after the order could not be completed
+     *
+     * When the gateway accepts the reversal, the attempt is cleaned up like any failed payment. When it does
+     * not, the order (if any) is kept for a manual review, the cart is not given back, the merchant is alerted
+     * with a critical log entry, and the shopper is asked to contact the store instead of paying again.
+     *
+     * @param Quote $quote
+     * @param mixed $order the order this attempt created, if any
+     * @param Throwable $exception
+     * @return void
+     * @throws LocalizedException when the payment could not be reversed
+     */
+    private function reverseAcceptedPayment(Quote $quote, $order, Throwable $exception): void
+    {
+        $payment = $this->acceptedPayment;
+        $context = [
+            'payment_id' => $payment['id'],
+            'reference' => $payment['reference'],
+            'quote_id' => $quote->getId(),
+            'order_increment' => $this->orderHandler->isOrder($order) ? $order->getIncrementId() : null,
+            'error' => $exception->getMessage(),
+        ];
+
+        $this->psrLogger->error('Checkout.com: payment accepted but the order failed, reversing the payment', $context);
+
+        if ($this->paymentReversal->reverse($payment['id'], $payment['status'], $payment['reference'])) {
+            $this->setAttemptState(PaymentAttempt::STATE_REVERSED);
+            $this->psrLogger->warning('Checkout.com: payment of the failed order was reversed', $context);
+
+            return;
+        }
+
+        // Keep everything as it is for the merchant to reconcile: no order cleanup, no cart restore
+        $this->isAttemptCleanedUp = true;
+        $this->setAttemptState(PaymentAttempt::STATE_UNRECONCILED);
+        $this->psrLogger->critical(
+            'Checkout.com: payment accepted but the order failed and the payment could not be voided or refunded.'
+            . ' Reconcile it manually.',
+            $context
+        );
+
+        $this->refuse($this->getUnreconciledMessage($payment['reference']));
+    }
+
+    /**
+     * Change the state of the session's payment attempt record, without failing the shopper's request
+     *
+     * @param string $state
+     * @return void
+     */
+    private function setAttemptState(string $state): void
+    {
+        try {
+            $this->paymentAttempt->setState($state);
+        } catch (Throwable $e) {
+            $this->psrLogger->error('Checkout.com: payment attempt state could not be saved', [
+                'state' => $state,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Get the message for a shopper whose payment may have been taken without an order
+     *
+     * @param string $reference
+     * @return Phrase
+     */
+    private function getUnreconciledMessage(string $reference): Phrase
+    {
+        return __(
+            'We could not complete your order, but your payment may have been taken. Please do not pay again;'
+            . ' contact us and quote reference %1.',
+            $reference
+        );
     }
 
     /**
@@ -391,6 +557,10 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
 
         if ($this->config->isPaymentWithOrderFirst()) {
             $this->orderStatusHandler->handleFailedPayment($order);
+        } else {
+            // Payment first: the order only exists because its payment was accepted, and that payment has
+            // been reversed; cancel and delete it as checkoutcom/magento2 does for a failed payment-first order
+            $this->orderHandler->deleteOrder($order);
         }
     }
 
