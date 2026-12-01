@@ -1,0 +1,49 @@
+<?xml version="1.0"?>
+<!--
+/**
+ * @copyright Copyright (c) 2025 Magebit, Ltd. (https://magebit.com/)
+ * @author    Magebit <info@magebit.com>
+ * @license   MIT
+ */
+-->
+<schema xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="urn:magento:framework:Setup/Declaration/Schema/etc/schema.xsd">
+    <table name="magebit_checkoutcom_payment_attempt" resource="checkout" engine="innodb"
+           comment="Checkout.com payment attempts and retry holds per quote">
+        <column xsi:type="int" name="attempt_id" unsigned="true" nullable="false" identity="true"
+                comment="Attempt ID"/>
+        <column xsi:type="int" name="quote_id" unsigned="true" nullable="false" comment="Quote ID"/>
+        <column xsi:type="int" name="active_quote_id" unsigned="true" nullable="true"
+                comment="Quote ID while the attempt holds the quote, NULL once released"/>
+        <column xsi:type="smallint" name="store_id" unsigned="true" nullable="false" default="0"
+                comment="Store ID"/>
+        <column xsi:type="varchar" name="reference" nullable="false" length="50"
+                comment="Payment reference (order number)"/>
+        <column xsi:type="varchar" name="idempotency_key" nullable="false" length="64"
+                comment="Idempotency key of the requests of this attempt"/>
+        <column xsi:type="varchar" name="payment_id" nullable="true" length="64" comment="Gateway payment ID"/>
+        <column xsi:type="varchar" name="method" nullable="false" length="64" comment="Payment method code"/>
+        <column xsi:type="varchar" name="source" nullable="true" length="32" comment="APM source"/>
+        <column xsi:type="int" name="order_id" unsigned="true" nullable="true" comment="Order entity ID"/>
+        <column xsi:type="varchar" name="increment_id" nullable="true" length="50" comment="Order number"/>
+        <column xsi:type="varchar" name="state" nullable="false" length="32" comment="Attempt state"/>
+        <column xsi:type="varchar" name="reversal_action_id" nullable="true" length="64"
+                comment="Gateway action ID of the void or refund"/>
+        <column xsi:type="timestamp" name="created_at" on_update="false" nullable="false"
+                default="CURRENT_TIMESTAMP" comment="Created at"/>
+        <column xsi:type="timestamp" name="updated_at" on_update="true" nullable="false"
+                default="CURRENT_TIMESTAMP" comment="Updated at"/>
+        <constraint xsi:type="primary" referenceId="PRIMARY">
+            <column name="attempt_id"/>
+        </constraint>
+        <constraint xsi:type="unique" referenceId="MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_ACTIVE_QUOTE_ID">
+            <column name="active_quote_id"/>
+        </constraint>
+        <index referenceId="MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_QUOTE_ID" indexType="btree">
+            <column name="quote_id"/>
+        </index>
+        <index referenceId="MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_PAYMENT_ID" indexType="btree">
+            <column name="payment_id"/>
+        </index>
+    </table>
+</schema>

@@ -10,17 +10,20 @@ declare(strict_types=1);
 namespace Magebit\CheckoutComPayment\Test\Unit\Magewire\Payment\Method;
 
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComMBWayStatus;
+use Magebit\CheckoutComPayment\Model\Attempt\AttemptReconciler;
+use Magebit\CheckoutComPayment\Model\Attempt\AttemptStore;
+use Magebit\CheckoutComPayment\Model\Attempt\GatewayPayments;
 use Magebit\CheckoutComPayment\Model\Order\MbWayOrderResolver;
 use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
 use Magebit\CheckoutComPayment\Model\Session\PaymentAttempt;
 use Magebit\CheckoutComPayment\Test\Unit\Stub\CheckoutSessionStub;
+use Magebit\CheckoutComPayment\Test\Unit\Stub\InMemoryAttemptStore;
 use Magebit\CheckoutComPayment\ViewModel\MbWay;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\DB\Select;
 use Magento\Framework\Message\ManagerInterface;
 use Magento\Framework\Serialize\Serializer\Json;
-use Magento\Framework\Stdlib\DateTime\DateTime;
 use Magento\Framework\UrlInterface;
 use Magento\Sales\Model\Order;
 use Magento\Store\Api\Data\StoreInterface;
@@ -31,29 +34,37 @@ use Psr\Log\LoggerInterface;
 
 class CheckoutComMBWayStatusTest extends TestCase
 {
-    private const NOW = 1700000000;
     private const ORDER_ID = 42;
     private const INCREMENT_ID = '000000042';
     private const QUOTE_ID = 7;
+    private const PAYMENT_ID = 'pay_1';
 
     private CheckoutSessionStub $session;
+    private InMemoryAttemptStore $store;
     private MbWayOrderResolver|MockObject $resolver;
     private AttemptQuoteRestorer|MockObject $restorer;
+    private AttemptReconciler|MockObject $reconciler;
+    private GatewayPayments|MockObject $gatewayPayments;
     private ManagerInterface|MockObject $messages;
     private array $webhooks = [];
 
     protected function setUp(): void
     {
         $this->session = new CheckoutSessionStub(['last_order_id' => self::ORDER_ID]);
+        $this->store = new InMemoryAttemptStore();
         $this->resolver = $this->createMock(MbWayOrderResolver::class);
         $this->restorer = $this->createMock(AttemptQuoteRestorer::class);
+        $this->restorer->method('restore')->willReturn(AttemptQuoteRestorer::RESTORED);
+        $this->reconciler = $this->createMock(AttemptReconciler::class);
+        $this->gatewayPayments = $this->createMock(GatewayPayments::class);
         $this->messages = $this->createMock(ManagerInterface::class);
     }
 
-    public function testDeletedOrderEndsPollingAsAFailureAndRestoresItsCart(): void
+    public function testDeletedOrderIsConfirmedUnpaidAtTheGatewayBeforeTheCartIsRestored(): void
     {
-        $this->recordAttempt(self::NOW - 30);
+        $this->recordAttempt();
         $this->resolver->method('resolve')->willReturn(null);
+        $this->reconcilerSettles(AttemptStore::STATE_FAILED);
         $this->restorer->expects($this->once())->method('restore')->with(self::QUOTE_ID, null);
         $this->messages->expects($this->once())->method('addErrorMessage');
 
@@ -63,29 +74,42 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_DECLINED, $component->outcome);
         $this->assertSame(['https://shop.test/hyva_checkout/index'], $component->redirects);
         $this->assertArrayNotHasKey(PaymentAttempt::SESSION_KEY, $this->session->values);
+        $this->assertSame(AttemptStore::STATE_FAILED, $this->store->stateOf());
     }
 
-    public function testExpiryEventWithoutResponseCodeEndsPolling(): void
+    public function testDeletedOrderWithAnUnknownOutcomeKeepsPolling(): void
+    {
+        $this->recordAttempt();
+        $this->resolver->method('resolve')->willReturn(null);
+        $this->reconciler->method('reconcile')->willReturnArgument(0);
+        $this->restorer->expects($this->never())->method('restore');
+
+        $this->assertTrue($this->poll()->isPolling);
+    }
+
+    public function testExpiryEventOfTheAttemptsPaymentEndsPolling(): void
     {
         $order = $this->createOrder();
-        $this->recordAttempt(self::NOW - 30);
+        $this->recordAttempt();
         $this->resolver->method('resolve')->willReturn($order);
         $this->webhooks = [
-            $this->webhook('payment_pending', []),
-            $this->webhook('payment_expired', []),
+            $this->webhook('payment_pending', [], '2025-01-01T10:00:00Z'),
+            $this->webhook('payment_expired', [], '2025-01-01T10:05:00Z'),
         ];
+        $this->reconciler->expects($this->never())->method('reconcile');
         $this->restorer->expects($this->once())->method('restore')->with(self::QUOTE_ID, $order);
 
         $component = $this->poll();
 
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_DECLINED, $component->outcome);
         $this->assertSame(['https://shop.test/hyva_checkout/index'], $component->redirects);
+        $this->assertNull($this->store->getOpenForQuote(self::QUOTE_ID));
     }
 
     public function testDeclineCodeEndsPolling(): void
     {
         $this->resolver->method('resolve')->willReturn($this->createOrder());
-        $this->recordAttempt(self::NOW - 30);
+        $this->recordAttempt();
         $this->webhooks = [$this->webhook('payment_declined', ['response_code' => '20051'])];
         $this->messages->expects($this->once())->method('addErrorMessage')->with(
             $this->callback(fn ($message) => (string)$message === 'Your payment was declined. Reason: Declined')
@@ -94,10 +118,10 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_DECLINED, $this->poll()->outcome);
     }
 
-    public function testApprovalRedirectsToTheSuccessPage(): void
+    public function testApprovalRedirectsToTheSuccessPageAndReleasesTheAttempt(): void
     {
         $this->resolver->method('resolve')->willReturn($this->createOrder());
-        $this->recordAttempt(self::NOW - 30);
+        $this->recordAttempt();
         $this->webhooks = [$this->webhook('payment_approved', ['response_code' => '10000'])];
         $this->restorer->expects($this->never())->method('restore');
 
@@ -105,13 +129,34 @@ class CheckoutComMBWayStatusTest extends TestCase
 
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_SUCCESS, $component->outcome);
         $this->assertSame(['https://shop.test/checkout/onepage/success'], $component->redirects);
+        $this->assertSame(AttemptStore::STATE_COMPLETED, $this->store->stateOf());
     }
 
-    public function testKeepsPollingWhilePendingWithinTheWait(): void
+    public function testApprovalFollowedByAVoidIsResolvedByTheGateway(): void
+    {
+        $order = $this->createOrder();
+        $this->resolver->method('resolve')->willReturn($order);
+        $this->recordAttempt();
+        // Stored out of order: the void happened after the approval
+        $this->webhooks = [
+            $this->webhook('payment_voided', [], '2025-01-01T10:09:00Z'),
+            $this->webhook('payment_approved', ['response_code' => '10000'], '2025-01-01T10:01:00Z'),
+        ];
+        $this->reconcilerSettles(AttemptStore::STATE_FAILED);
+        $this->restorer->expects($this->once())->method('restore')->with(self::QUOTE_ID, $order);
+
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_DECLINED, $this->poll()->outcome);
+    }
+
+    public function testConflictingEventsAreNotTrustedWhileTheGatewayIsUnsure(): void
     {
         $this->resolver->method('resolve')->willReturn($this->createOrder());
-        $this->recordAttempt(self::NOW - 60);
-        $this->webhooks = [$this->webhook('payment_pending', [])];
+        $this->recordAttempt();
+        $this->webhooks = [
+            $this->webhook('payment_approved', ['response_code' => '10000']),
+            $this->webhook('payment_voided', []),
+        ];
+        $this->reconciler->expects($this->once())->method('reconcile')->willReturnArgument(0);
         $this->restorer->expects($this->never())->method('restore');
 
         $component = $this->poll();
@@ -120,24 +165,67 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->assertSame([], $component->redirects);
     }
 
-    public function testStopsAfterTheMaximumWait(): void
+    public function testKeepsPollingWhilePendingWithinTheWait(): void
     {
-        $order = $this->createOrder();
-        $this->resolver->method('resolve')->willReturn($order);
-        $this->recordAttempt(self::NOW - CheckoutComMBWayStatus::MAX_WAIT_SECONDS);
-        $this->restorer->expects($this->once())->method('restore')->with(self::QUOTE_ID, $order);
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->recordAttempt(60);
+        $this->webhooks = [$this->webhook('payment_pending', [])];
+        $this->reconciler->expects($this->never())->method('reconcile');
+        $this->restorer->expects($this->never())->method('restore');
 
         $component = $this->poll();
 
+        $this->assertTrue($component->isPolling);
+        $this->assertSame([], $component->redirects);
+    }
+
+    public function testTimeoutKeepsTheAttemptPendingAndTheCartClosed(): void
+    {
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->recordAttempt(CheckoutComMBWayStatus::MAX_WAIT_SECONDS);
+        $this->reconciler->expects($this->once())->method('reconcile')->willReturnArgument(0);
+        $this->restorer->expects($this->never())->method('restore');
+        $this->messages->expects($this->never())->method('addErrorMessage');
+
+        $component = $this->poll();
+
+        $this->assertFalse($component->isPolling);
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_TIMEOUT, $component->outcome);
+        $this->assertSame([], $component->redirects);
+        $this->assertSame(AttemptStore::STATE_PLACED, $this->store->stateOf());
+        $this->assertSame(self::QUOTE_ID, $this->store->getOpenForQuote(self::QUOTE_ID)['quote_id']);
+        $this->assertSame(1, $this->session->values[PaymentAttempt::SESSION_KEY]);
+    }
+
+    public function testTimeoutWithAConfirmedDeclineRestoresTheCart(): void
+    {
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->recordAttempt(CheckoutComMBWayStatus::MAX_WAIT_SECONDS);
+        $this->reconcilerSettles(AttemptStore::STATE_FAILED);
+        $this->restorer->expects($this->once())->method('restore');
+
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_DECLINED, $this->poll()->outcome);
+    }
+
+    public function testDoesNotReplaceAnotherCartTheShopperStarted(): void
+    {
+        $this->restorer = $this->createMock(AttemptQuoteRestorer::class);
+        $this->restorer->method('restore')->willReturn(AttemptQuoteRestorer::KEPT_OTHER_CART);
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->recordAttempt();
+        $this->webhooks = [$this->webhook('payment_declined', ['response_code' => '20051'])];
+        $this->messages->expects($this->once())->method('addNoticeMessage');
+
+        $component = $this->poll();
+
         $this->assertSame(['https://shop.test/checkout/cart'], $component->redirects);
     }
 
-    public function testIgnoresEventsOfAnotherReference(): void
+    public function testIgnoresEventsOfAnotherPayment(): void
     {
         $this->resolver->method('resolve')->willReturn($this->createOrder());
-        $this->recordAttempt(self::NOW - 30);
-        $this->webhooks = [$this->webhook('payment_declined', ['response_code' => '20051'], '000000999')];
+        $this->recordAttempt();
+        $this->webhooks = [$this->webhook('payment_declined', ['response_code' => '20051'], null, 'pay_other')];
 
         $this->assertTrue($this->poll()->isPolling);
     }
@@ -155,12 +243,21 @@ class CheckoutComMBWayStatusTest extends TestCase
 
     public function testAttemptOfAnotherOrderIsNotUsed(): void
     {
-        $this->recordAttempt(self::NOW - 30);
+        $this->recordAttempt();
         $this->session->values['last_order_id'] = 43;
         $this->resolver->method('resolve')->willReturn(null);
         $this->restorer->expects($this->never())->method('restore');
 
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_NOT_FOUND, $this->poll()->outcome);
+    }
+
+    private function reconcilerSettles(string $state): void
+    {
+        $this->reconciler->method('reconcile')->willReturnCallback(function (array $attempt) use ($state) {
+            $this->store->transition((int)$attempt['attempt_id'], [AttemptStore::STATE_PLACED], $state);
+
+            return $this->store->get((int)$attempt['attempt_id']);
+        });
     }
 
     private function poll(): CheckoutComMBWayStatus
@@ -182,6 +279,11 @@ class CheckoutComMBWayStatusTest extends TestCase
         $config = $this->createMock(MbWay::class);
         $config->method('getMbWayAdditionalSuccessStates')->willReturn([]);
 
+        $store = $this->createMock(StoreInterface::class);
+        $store->method('getId')->willReturn(1);
+        $storeManager = $this->createMock(StoreManagerInterface::class);
+        $storeManager->method('getStore')->willReturn($store);
+
         $component = new class(
             new Json(),
             $this->createMock(LoggerInterface::class),
@@ -191,7 +293,10 @@ class CheckoutComMBWayStatusTest extends TestCase
             $url,
             $this->resolver,
             $this->restorer,
-            $this->createPaymentAttempt()
+            new PaymentAttempt($this->session, $this->store, $storeManager),
+            $this->store,
+            $this->reconciler,
+            $this->gatewayPayments
         ) extends CheckoutComMBWayStatus {
             public array $redirects = [];
 
@@ -206,36 +311,27 @@ class CheckoutComMBWayStatusTest extends TestCase
         return $component;
     }
 
-    private function createPaymentAttempt(): PaymentAttempt
+    private function recordAttempt(int $ageSeconds = 30): void
     {
-        $dateTime = $this->createMock(DateTime::class);
-        $dateTime->method('gmtTimestamp')->willReturn(self::NOW);
-        $store = $this->createMock(StoreInterface::class);
-        $store->method('getId')->willReturn(1);
-        $storeManager = $this->createMock(StoreManagerInterface::class);
-        $storeManager->method('getStore')->willReturn($store);
-
-        return new PaymentAttempt($this->session, $dateTime, $storeManager);
-    }
-
-    private function recordAttempt(int $startedAt): void
-    {
-        $this->session->values[PaymentAttempt::SESSION_KEY] = [
-            'state' => PaymentAttempt::STATE_PLACED,
+        $this->store->ageSeconds = $ageSeconds;
+        $attempt = $this->store->add([
+            'state' => AttemptStore::STATE_PLACED,
             'quote_id' => self::QUOTE_ID,
-            'store_id' => 1,
             'reference' => self::INCREMENT_ID,
-            'payment_id' => 'pay_1',
-            'method' => 'checkoutcom_apm',
+            'payment_id' => self::PAYMENT_ID,
             'source' => 'mbway',
             'order_id' => self::ORDER_ID,
             'increment_id' => self::INCREMENT_ID,
-            'started_at' => $startedAt,
-        ];
+        ]);
+        $this->session->values[PaymentAttempt::SESSION_KEY] = $attempt['attempt_id'];
     }
 
-    private function webhook(string $type, array $data, string $reference = self::INCREMENT_ID): array
-    {
+    private function webhook(
+        string $type,
+        array $data,
+        ?string $createdOn = null,
+        string $paymentId = self::PAYMENT_ID
+    ): array {
         static $id = 0;
 
         return [
@@ -243,7 +339,12 @@ class CheckoutComMBWayStatusTest extends TestCase
             'event_type' => $type,
             'event_data' => json_encode([
                 'type' => $type,
-                'data' => $data + ['reference' => $reference, 'response_summary' => 'Declined'],
+                'created_on' => $createdOn ?? '2025-01-01T10:00:00Z',
+                'data' => $data + [
+                    'id' => $paymentId,
+                    'reference' => self::INCREMENT_ID,
+                    'response_summary' => 'Declined',
+                ],
             ]),
         ];
     }

@@ -13,4 +13,8 @@
         <plugin name="magebit_checkoutcom_webhook_check_auth"
                 type="Magebit\CheckoutComPayment\Plugin\Service\WebhookCheckAuthPlugin"/>
     </type>
+    <type name="CheckoutCom\Magento2\Controller\Webhook\Callback">
+        <plugin name="magebit_checkoutcom_reconcile_payment_attempt"
+                type="Magebit\CheckoutComPayment\Plugin\Webhook\ReconcilePaymentAttemptPlugin"/>
+    </type>
 </config>

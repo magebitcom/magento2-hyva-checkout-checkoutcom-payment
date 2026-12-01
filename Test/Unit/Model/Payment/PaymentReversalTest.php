@@ -46,17 +46,24 @@ class PaymentReversalTest extends TestCase
         $this->api = $this->createMock(ApiHandlerService::class);
         $this->api->method('init')->with('default', 'store')->willReturnSelf();
         $this->api->method('getCheckoutApi')->willReturn($checkoutApi);
-        $this->api->method('isValidResponse')->willReturnCallback(fn (array $response) => $response === self::VALID);
+        $this->api->method('isValidResponse')->willReturnCallback(fn (array $response) => ($response['http_metadata'] ?? null) === 'valid');
     }
 
-    public function testVoidsAnAuthorisedPayment(): void
+    public function testAnAcceptedVoidIsOnlyRequestedWithItsActionId(): void
     {
         $this->payments->expects($this->once())->method('voidPayment')
-            ->with('pay_1', $this->callback(fn (VoidRequest $request) => $request->reference === '000000042'))
-            ->willReturn(self::VALID);
+            ->with(
+                'pay_1',
+                $this->callback(fn (VoidRequest $request) => $request->reference === '000000042'),
+                'key-1-void'
+            )
+            ->willReturn(self::VALID + ['action_id' => 'act_1']);
         $this->payments->expects($this->never())->method('refundPayment');
 
-        $this->assertTrue($this->createReversal()->reverse('pay_1', 'Authorized', '000000042'));
+        $this->assertSame(
+            ['result' => PaymentReversal::RESULT_REQUESTED, 'type' => 'void', 'action_id' => 'act_1'],
+            $this->createReversal()->reverse('pay_1', 'Authorized', '000000042', 'key-1')
+        );
     }
 
     public function testRefundsWhenTheVoidFails(): void
@@ -64,18 +71,29 @@ class PaymentReversalTest extends TestCase
         $this->payments->expects($this->once())->method('voidPayment')
             ->willThrowException(new CheckoutApiException('already captured'));
         $this->payments->expects($this->once())->method('refundPayment')
-            ->with('pay_1', $this->callback(fn (RefundRequest $request) => $request->amount === null))
-            ->willReturn(self::VALID);
+            ->with(
+                'pay_1',
+                $this->callback(fn (RefundRequest $request) => $request->amount === null),
+                'key-1-refund'
+            )
+            ->willReturn(self::VALID + ['action_id' => 'act_2']);
 
-        $this->assertTrue($this->createReversal()->reverse('pay_1', 'Authorized', '000000042'));
+        $this->assertSame(
+            ['result' => PaymentReversal::RESULT_REQUESTED, 'type' => 'refund', 'action_id' => 'act_2'],
+            $this->createReversal()->reverse('pay_1', 'Authorized', '000000042', 'key-1')
+        );
     }
 
     public function testRefundsACapturedPaymentWithoutVoiding(): void
     {
         $this->payments->expects($this->never())->method('voidPayment');
-        $this->payments->expects($this->once())->method('refundPayment')->willReturn(self::VALID);
+        $this->payments->expects($this->once())->method('refundPayment')
+            ->willReturn(self::VALID + ['action_id' => 'act_2']);
 
-        $this->assertTrue($this->createReversal()->reverse('pay_1', 'Captured', '000000042'));
+        $result = $this->createReversal()->reverse('pay_1', 'Captured', '000000042', 'key-1');
+
+        $this->assertSame(PaymentReversal::RESULT_REQUESTED, $result['result']);
+        $this->assertSame('refund', $result['type']);
     }
 
     public function testFailsWhenNeitherTheVoidNorTheRefundIsAccepted(): void
@@ -83,14 +101,20 @@ class PaymentReversalTest extends TestCase
         $this->payments->method('voidPayment')->willReturn(['http_metadata' => 'rejected']);
         $this->payments->method('refundPayment')->willThrowException(new CheckoutApiException('refused'));
 
-        $this->assertFalse($this->createReversal()->reverse('pay_1', 'Authorized', '000000042'));
+        $this->assertSame(
+            PaymentReversal::RESULT_FAILED,
+            $this->createReversal()->reverse('pay_1', 'Authorized', '000000042', 'key-1')['result']
+        );
     }
 
     public function testFailsWithoutAPaymentId(): void
     {
         $this->payments->expects($this->never())->method('voidPayment');
 
-        $this->assertFalse($this->createReversal()->reverse('', 'Authorized', '000000042'));
+        $this->assertSame(
+            PaymentReversal::RESULT_FAILED,
+            $this->createReversal()->reverse('', 'Authorized', '000000042', 'key-1')['result']
+        );
     }
 
     private function createReversal(): PaymentReversal
