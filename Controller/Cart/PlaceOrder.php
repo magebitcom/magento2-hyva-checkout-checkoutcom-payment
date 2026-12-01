@@ -18,6 +18,7 @@ use Magento\Framework\Controller\Result\JsonFactory;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
 use Magento\Framework\UrlInterface;
+use Magebit\CheckoutComPayment\Model\ApplePay\ExpressAvailability;
 use Magebit\CheckoutComPayment\Model\Magewire\Payment\CheckoutComPlaceOrderService;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApplePay;
 
@@ -38,6 +39,7 @@ class PlaceOrder implements HttpPostActionInterface
      * @param JsonSerializer $jsonSerializer
      * @param LoggerInterface $logger
      * @param UrlInterface $urlBuilder
+     * @param ExpressAvailability $expressAvailability
      */
     public function __construct(
         private readonly RequestInterface $request,
@@ -47,6 +49,7 @@ class PlaceOrder implements HttpPostActionInterface
         private readonly JsonSerializer $jsonSerializer,
         private readonly LoggerInterface $logger,
         private readonly UrlInterface $urlBuilder,
+        private readonly ExpressAvailability $expressAvailability,
     ) {
     }
 
@@ -81,9 +84,14 @@ class PlaceOrder implements HttpPostActionInterface
                 throw new LocalizedException(__('Missing required payment parameters.'));
             }
 
-            // Set the payment method on the quote; importData() rejects a method that is not available for it
+            // Apple Pay must be available for the express buttons (not necessarily on the checkout page)
             $quote = $this->checkoutSession->getQuote();
-            $quote->getPayment()->importData(['method' => $methodId]);
+            if (!$this->expressAvailability->isAvailable($quote)) {
+                throw new LocalizedException(__('The requested Payment Method is not available.'));
+            }
+
+            // Not importData(): the method's isAvailable() also requires Apple Pay on the checkout page
+            $quote->getPayment()->setMethod($methodId);
 
             // Store the payment token in the session (same as checkout flow)
             /** @noinspection PhpUndefinedMethodInspection */
