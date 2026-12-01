@@ -401,20 +401,33 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     /**
      * Get alternative payment method data
      *
-     * @return array
+     * Only the fields allowed for the selected method are taken from the session, so they can never replace
+     * source, methodId or anything else in the payment request.
+     *
+     * @return array|null null when no known alternative payment method is selected
      */
-    public function getApmData(): array
+    public function getApmData(): ?array
     {
         $selectedApm = $this->session->getData(CheckoutComApm::SELECTED_APM);
+
+        if (!is_string($selectedApm) || !isset(CheckoutComApm::APM_FIELDS[$selectedApm])) {
+            return null;
+        }
+
         $apmData = $this->session->getData(CheckoutComApm::APM_DATA) ?: [];
+        $methodData = is_array($apmData[$selectedApm] ?? null) ? $apmData[$selectedApm] : [];
 
         $data = [
             'methodId' => 'checkoutcom_apm',
             'source' => $selectedApm
         ];
 
-        if (isset($apmData[$selectedApm])) {
-            $data = array_merge($data, $apmData[$selectedApm]);
+        foreach (CheckoutComApm::APM_FIELDS[$selectedApm] as $field => $pattern) {
+            $value = $methodData[$field] ?? null;
+
+            if (is_string($value) && preg_match($pattern, $value)) {
+                $data[$field] = $value;
+            }
         }
 
         return $data;

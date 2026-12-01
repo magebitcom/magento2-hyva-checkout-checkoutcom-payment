@@ -42,6 +42,16 @@ class CheckoutComApm extends Form implements EvaluationInterface
     public const APM_DATA = 'checkoutcom_apm_data';
 
     /**
+     * Fields each alternative payment method may store, with the format each value must match
+     */
+    public const APM_FIELDS = [
+        'mbway' => [
+            'country_code' => '/^\d{1,3}$/',
+            'number' => '/^\d{1,15}$/',
+        ],
+    ];
+
+    /**
      * @var string[]
      */
     protected $loader = [
@@ -87,6 +97,11 @@ class CheckoutComApm extends Form implements EvaluationInterface
      */
     public function selectMethod(string $method): void
     {
+        if (!array_key_exists($method, $this->getAvailableApmMethods())) {
+            $this->dispatchErrorMessage(__('You need to select a payment method.'));
+            return;
+        }
+
         $this->selectedMethod = $method;
         $this->checkoutSession->setData(self::SELECTED_APM, $method);
     }
@@ -118,13 +133,22 @@ class CheckoutComApm extends Form implements EvaluationInterface
     /**
      * Update APM data in session
      *
+     * Only the known fields of a known method are stored, and only when the value is empty or matches the
+     * field's format, so browser input never adds other keys to the payment request.
+     *
      * @param string $method
      * @param string $key
-     * @param $value
+     * @param string $value
      * @return void
      */
-    public function updateApmData(string $method, string $key, $value): void
+    private function updateApmData(string $method, string $key, string $value): void
     {
+        $pattern = self::APM_FIELDS[$method][$key] ?? null;
+
+        if ($pattern === null || ($value !== '' && !preg_match($pattern, $value))) {
+            return;
+        }
+
         $apmData = $this->checkoutSession->getData(self::APM_DATA) ?: [];
 
         if (!isset($apmData[$method])) {
@@ -156,7 +180,9 @@ class CheckoutComApm extends Form implements EvaluationInterface
      */
     public function evaluateCompletion(EvaluationResultFactory $resultFactory): EvaluationResultInterface
     {
-        if (empty($this->selectedMethod)) {
+        if (empty($this->selectedMethod)
+            || !array_key_exists($this->selectedMethod, $this->getAvailableApmMethods())
+        ) {
             return $resultFactory->createErrorMessageEvent()
                 ->withCustomEvent('payment:method:error')
                 ->withMessage('You need to select a payment method.');
@@ -167,6 +193,14 @@ class CheckoutComApm extends Form implements EvaluationInterface
                 return $resultFactory->createErrorMessageEvent()
                     ->withCustomEvent('payment:method:error')
                     ->withMessage('Please complete all required fields for MB WAY payment.');
+            }
+
+            if (!preg_match(self::APM_FIELDS['mbway']['country_code'], $this->mbwayCountryCode)
+                || !preg_match(self::APM_FIELDS['mbway']['number'], $this->mbwayPhoneNumber)
+            ) {
+                return $resultFactory->createErrorMessageEvent()
+                    ->withCustomEvent('payment:method:error')
+                    ->withMessage('Please enter a valid country code and phone number using digits only.');
             }
 
             if ($this->config->isPhoneValidationEnabled() && !$this->isNumberValid($this->mbwayPhoneNumber)) {
