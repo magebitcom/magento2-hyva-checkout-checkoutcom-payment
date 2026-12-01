@@ -14,7 +14,7 @@
                 comment="Attempt ID"/>
         <column xsi:type="int" name="quote_id" unsigned="true" nullable="false" comment="Quote ID"/>
         <column xsi:type="int" name="active_quote_id" unsigned="true" nullable="true"
-                comment="Quote ID while the attempt holds the quote, NULL once released"/>
+                comment="Quote ID while the attempt holds the quote or once it produced the quote's paid order"/>
         <column xsi:type="smallint" name="store_id" unsigned="true" nullable="false" default="0"
                 comment="Store ID"/>
         <column xsi:type="varchar" name="reference" nullable="false" length="50"
@@ -29,6 +29,19 @@
         <column xsi:type="varchar" name="state" nullable="false" length="32" comment="Attempt state"/>
         <column xsi:type="varchar" name="reversal_action_id" nullable="true" length="64"
                 comment="Gateway action ID of the void or refund"/>
+        <column xsi:type="bigint" name="amount_minor" unsigned="true" nullable="true"
+                comment="Amount requested, in the currency's minor units as sent to the gateway"/>
+        <column xsi:type="varchar" name="currency" nullable="true" length="3" comment="Currency requested"/>
+        <column xsi:type="varchar" name="owner_token" nullable="true" length="64"
+                comment="Token of the live place-order request that owns the attempt"/>
+        <column xsi:type="timestamp" name="lease_expires_at" on_update="false" nullable="true"
+                comment="Until when the owning request may act on the attempt alone"/>
+        <column xsi:type="int" name="version" unsigned="true" nullable="false" default="0"
+                comment="Incremented on every change, so that a compare-and-set always reports its row"/>
+        <column xsi:type="smallint" name="check_count" unsigned="true" nullable="false" default="0"
+                comment="Background reconciliation checks so far"/>
+        <column xsi:type="timestamp" name="next_check_at" on_update="false" nullable="true"
+                comment="Earliest next background reconciliation check"/>
         <column xsi:type="timestamp" name="created_at" on_update="false" nullable="false"
                 default="CURRENT_TIMESTAMP" comment="Created at"/>
         <column xsi:type="timestamp" name="updated_at" on_update="true" nullable="false"
@@ -39,6 +52,12 @@
         <constraint xsi:type="unique" referenceId="MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_ACTIVE_QUOTE_ID">
             <column name="active_quote_id"/>
         </constraint>
+        <constraint xsi:type="unique" referenceId="MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_IDEMPOTENCY_KEY">
+            <column name="idempotency_key"/>
+        </constraint>
+        <index referenceId="MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_STATE" indexType="btree">
+            <column name="state"/>
+        </index>
         <index referenceId="MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_QUOTE_ID" indexType="btree">
             <column name="quote_id"/>
         </index>

@@ -29,12 +29,17 @@ use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComCard;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComGooglePay;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComVault;
 use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
+use Magebit\CheckoutComPayment\Model\Apm\MbWayAvailability;
 use Magebit\CheckoutComPayment\Model\Apm\MbWayPaymentRequest;
+use Magebit\CheckoutComPayment\Model\Attempt\AttemptContext;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptInProgressException;
+use Magebit\CheckoutComPayment\Model\Attempt\AttemptLeaseLostException;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptReconciler;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptStore;
 use Magebit\CheckoutComPayment\Model\Attempt\FailedAttemptCleaner;
 use Magebit\CheckoutComPayment\Model\Attempt\GatewayPayments;
+use Magebit\CheckoutComPayment\Model\Attempt\QuotePlacementGuard;
+use Magebit\CheckoutComPayment\Model\Payment\GatewayAmount;
 use Magebit\CheckoutComPayment\Model\Session\PaymentAttempt;
 use Magento\Checkout\Model\Session;
 use Magento\Framework\App\Config\ScopeConfigInterface;
@@ -94,6 +99,20 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     private bool $keepOnHold = false;
 
     /**
+     * Whether the payment request of the current attempt was started (it may have reached the gateway)
+     *
+     * @var bool
+     */
+    private bool $paymentSent = false;
+
+    /**
+     * Owner token of the current place-order call: it owns its attempt until it ends
+     *
+     * @var string
+     */
+    private string $ownerToken = '';
+
+    /**
      * @param StoreManagerInterface $storeManager
      * @param ScopeConfigInterface $scopeConfig
      * @param QuoteHandlerService $quoteHandler
@@ -116,6 +135,10 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * @param AttemptReconciler $attemptReconciler
      * @param FailedAttemptCleaner $failedAttemptCleaner
      * @param MbWayPaymentRequest $mbWayPaymentRequest
+     * @param QuotePlacementGuard $placementGuard
+     * @param AttemptContext $attemptContext
+     * @param GatewayAmount $gatewayAmount
+     * @param MbWayAvailability $mbWayAvailability
      * @param AbstractOrderData|null $orderData
      */
     public function __construct(
@@ -141,6 +164,10 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         private readonly AttemptReconciler $attemptReconciler,
         private readonly FailedAttemptCleaner $failedAttemptCleaner,
         private readonly MbWayPaymentRequest $mbWayPaymentRequest,
+        private readonly QuotePlacementGuard $placementGuard,
+        private readonly AttemptContext $attemptContext,
+        private readonly GatewayAmount $gatewayAmount,
+        private readonly MbWayAvailability $mbWayAvailability,
         AbstractOrderData $orderData = null
     ) {
         parent::__construct($cartManagement, $orderData);
@@ -154,8 +181,12 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * Returns the entity id of the placed order. Any failure is thrown as a LocalizedException carrying the
      * message for the shopper, which is how Hyva Checkout's place-order processor expects a failed placement.
      *
-     * Every payment request is recorded as an attempt that holds the quote (AttemptStore) until its outcome is
-     * known: a quote with a held attempt cannot be paid again, from any session.
+     * Every entry point of this module that places a Checkout.com order (Hyvä's place-order call, the wallet
+     * components, the express endpoint) comes through here. The whole placement runs under Magento's cart lock for
+     * the quote, after the quote was read again from the database (QuotePlacementGuard). The quote is then claimed
+     * with an attempt (AttemptStore) before an order number is reserved or an order is created; the attempt holds the
+     * quote until its outcome is known, and for good once it produced the order. This request owns the attempt (a
+     * lease) until it ends: no webhook, status page or cron acts on it meanwhile.
      *
      * @param Quote $quote
      * @return int the order entity id
@@ -168,6 +199,8 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         $this->attempt = null;
         $this->acceptedStatus = '';
         $this->keepOnHold = false;
+        $this->paymentSent = false;
+        $this->ownerToken = '';
 
         $method = (string)$quote->getPayment()->getMethod();
         $data = $this->getPaymentData($method);
@@ -196,9 +229,72 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             $this->refuse(__('MB WAY is only available for payments in euro.'));
         }
 
-        // A previous payment for this cart is not settled: never take another one
+        if (($data['source'] ?? null) === 'mbway' && !$this->mbWayAvailability->isAvailable($quote)) {
+            $this->refuse(__('The selected payment method is not available.'));
+        }
+
+        try {
+            return $this->placementGuard->run($quote, fn () => $this->placeClaimedQuote($quote, $data));
+        } catch (LocalizedException $e) {
+            $this->errorMessage = $e->getMessage();
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Claim the quote with an attempt and place it; runs under the quote's cart lock
+     *
+     * @param Quote $quote
+     * @param array $data
+     * @return int the order entity id
+     * @throws LocalizedException
+     */
+    private function placeClaimedQuote(Quote $quote, array $data): int
+    {
+        // A previous payment for this cart is not settled, or it already produced the order: never take another one
         $this->assertNoPaymentInProgress($quote);
 
+        $this->ownerToken = bin2hex(random_bytes(16));
+
+        try {
+            $this->attempt = $this->attemptStore->start(
+                (int)$quote->getId(),
+                (int)$quote->getStoreId(),
+                (string)$data['methodId'],
+                isset($data['source']) ? (string)$data['source'] : null,
+                $this->ownerToken
+            );
+        } catch (AttemptInProgressException) {
+            // Another request claimed this cart in the meantime
+            $this->refuse($this->getHoldMessage(['state' => AttemptStore::STATE_REQUESTED, 'reference' => '']));
+        }
+
+        try {
+            return $this->placeAttempt($quote, $data);
+        } finally {
+            try {
+                $this->attemptStore->releaseLease((int)$this->attempt['attempt_id'], $this->ownerToken);
+            } catch (Throwable $e) {
+                // The lease then simply expires
+                $this->psrLogger->error('Checkout.com: payment attempt lease could not be released', [
+                    'attempt_id' => $this->attempt['attempt_id'],
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+    }
+
+    /**
+     * Reserve the order number or create the order, request the payment and complete the order
+     *
+     * @param Quote $quote
+     * @param array $data
+     * @return int the order entity id
+     * @throws LocalizedException
+     */
+    private function placeAttempt(Quote $quote, array $data): int
+    {
         $order = null;
         $failure = null;
 
@@ -223,6 +319,11 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             } else {
                 $failure = __('The order could not be processed.');
             }
+        } catch (AttemptLeaseLostException) {
+            // Another request took the attempt over (this one ran past its lease): it decides what happens now
+            $this->keepOnHold = true;
+            $this->attempt = $this->attemptStore->get((int)$this->attempt['attempt_id']) ?? $this->attempt;
+            $failure = $this->getHoldMessage($this->attempt) ?? __('The transaction could not be processed.');
         } catch (Throwable $e) {
             $failure = __('The transaction could not be processed. It is highly likely that the used card has issues, or that the given shipping or billing details contain problematic data.');
             if (isset($e->error_details)) {
@@ -230,10 +331,10 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             }
             $this->logger->write($e->getMessage());
 
-            if ($this->attempt !== null && $this->attempt['state'] === AttemptStore::STATE_ACCEPTED) {
+            if ($this->attempt['state'] === AttemptStore::STATE_ACCEPTED) {
                 // Never leave a payment taken without an order: give it back, or keep it on hold
                 $failure = $this->handleFailureAfterAcceptance($quote, $order, $e);
-            } elseif ($this->attempt !== null && AttemptStore::isHolding($this->attempt)) {
+            } elseif ($this->paymentSent && AttemptStore::isHolding($this->attempt)) {
                 // Failed while the payment's outcome was not recorded yet: keep the cart on hold until the
                 // reconciler has looked the payment up
                 $this->keepOnHold = true;
@@ -244,6 +345,11 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         $this->logger->write((string)$failure);
 
         if (!$this->keepOnHold) {
+            if (!$this->paymentSent) {
+                // No payment request left this request: release the claim
+                $this->setAttemptState(AttemptStore::STATE_FAILED);
+            }
+
             $this->cleanupFailedAttempt($quote, $order, (string)$failure);
         }
 
@@ -251,10 +357,11 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     }
 
     /**
-     * Refuse the placement while another attempt holds the quote
+     * Refuse the placement while another attempt holds the quote, or once an attempt produced its order
      *
-     * The holding attempt is first reconciled with the gateway, so a hold whose outcome is now known (paid,
-     * refused, reversal confirmed) does not block the shopper any longer than needed.
+     * The holding attempt is first reconciled with the gateway (unless its own placement is still running), so a
+     * hold whose outcome is now known (paid, refused, reversal confirmed) does not block the shopper any longer
+     * than needed.
      *
      * @param Quote $quote
      * @return void
@@ -268,9 +375,11 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             return;
         }
 
-        $open = $this->attemptReconciler->reconcile($open);
-
         if (AttemptStore::isHolding($open)) {
+            $open = $this->attemptReconciler->reconcile($open);
+        }
+
+        if (AttemptStore::isHolding($open) || $open['state'] === AttemptStore::STATE_COMPLETED) {
             $this->refuse($this->getHoldMessage($open));
         }
     }
@@ -301,29 +410,18 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         $currency = (string)($paymentFirst ? $quote->getQuoteCurrencyCode() : $order->getOrderCurrencyCode());
         $reference = $paymentFirst ? $reservedOrderId : (string)$order->getIncrementId();
 
-        try {
-            $this->attempt = $this->attemptStore->start(
-                (int)$quote->getId(),
-                (int)$quote->getStoreId(),
-                $reference,
-                (string)$data['methodId'],
-                isset($data['source']) ? (string)$data['source'] : null,
-                $paymentFirst ? null : (int)$order->getEntityId(),
-                $paymentFirst ? null : (string)$order->getIncrementId()
-            );
-        } catch (AttemptInProgressException) {
-            // Another request started a payment for this cart in the meantime
-            if (!$paymentFirst) {
-                $this->orderStatusHandler->handleFailedPayment($order);
-            }
-            $this->keepOnHold = true;
-            $failure = $this->getHoldMessage(['state' => AttemptStore::STATE_REQUESTED]);
-
-            return null;
-        }
+        // Record what is about to be requested, so a payment found later can be matched to this attempt
+        $this->bindAttempt([
+            'reference' => $reference,
+            'amount_minor' => $this->gatewayAmount->toMinorUnits($amount, $quote),
+            'currency' => $currency,
+            'order_id' => $paymentFirst ? null : (int)$order->getEntityId(),
+            'increment_id' => $paymentFirst ? null : (string)$order->getIncrementId(),
+        ]);
 
         // Get response and success
         try {
+            $this->paymentSent = true;
             $response = $this->requestPayment($quote, $data, $amount, $currency, $reference);
         } catch (Throwable $e) {
             $failure = $this->handleRequestFailure($e);
@@ -353,6 +451,15 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
 
         // From here on the payment is taken: record it so that it can be reversed if the order fails
         $this->recordAcceptedPayment($quote, $response, $reference);
+
+        // Only the owner of the attempt may create and save its order: renew the lease for that, or stop
+        if (!$this->attemptStore->renewLease(
+            (int)$this->attempt['attempt_id'],
+            $this->ownerToken,
+            [AttemptStore::STATE_ACCEPTED]
+        )) {
+            throw new AttemptLeaseLostException(__('The payment attempt was taken over by another request.'));
+        }
 
         // Create an order if processing is payment first
         $order = $order ?? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote);
@@ -385,12 +492,36 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     }
 
     /**
+     * Record the reference, amount and order of the attempt before its payment is requested
+     *
+     * @param array $data
+     * @return void
+     * @throws AttemptLeaseLostException when this request no longer owns the attempt
+     */
+    private function bindAttempt(array $data): void
+    {
+        $attemptId = (int)$this->attempt['attempt_id'];
+
+        if (!$this->attemptStore->transition(
+            $attemptId,
+            [AttemptStore::STATE_REQUESTED],
+            AttemptStore::STATE_REQUESTED,
+            $data,
+            $this->ownerToken
+        )) {
+            throw new AttemptLeaseLostException(__('The payment attempt was taken over by another request.'));
+        }
+
+        $this->attempt = $this->attemptStore->get($attemptId) ?? $this->attempt;
+    }
+
+    /**
      * Handle a payment request that threw instead of answering
      *
      * A request the gateway refused (an HTTP 4xx answer) or that was never sent (an error before the SDK call)
      * took no payment. Anything else (no answer, timeout, 5xx, idempotency conflict) may have been processed:
-     * the outcome is unknown, the attempt keeps the quote on hold and is reconciled by looking up the payments
-     * sent with its reference before another payment is allowed.
+     * the outcome is unknown, the attempt keeps the quote on hold and is reconciled by looking up the attempt's
+     * payments before another payment is allowed.
      *
      * @param Throwable $exception
      * @return Phrase the message for the shopper
@@ -424,7 +555,7 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
 
         // The reconciler cleans up this attempt's order itself if it finds the payment was not taken
         $this->keepOnHold = true;
-        $this->attempt = $this->attemptReconciler->reconcile($this->attempt);
+        $this->attempt = $this->attemptReconciler->reconcile($this->attempt, true, $this->ownerToken);
 
         return $this->getHoldMessage($this->attempt) ?? __('The transaction could not be processed.');
     }
@@ -455,7 +586,9 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     /**
      * Record the order saved with the accepted payment; never fails the placed order
      *
-     * A pending payment (MB WAY, 3-D Secure) keeps the quote on hold until the gateway reports its outcome.
+     * A pending payment (MB WAY, 3-D Secure) keeps the quote on hold until the gateway reports its outcome. If the
+     * state cannot be written, the attempt stays accepted: once the lease expires the reconciler finds the saved
+     * order carrying the payment and completes the attempt; it never reverses a payment of a saved order.
      *
      * @param Order $order
      * @return void
@@ -463,10 +596,16 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     private function recordPlacedOrder(Order $order): void
     {
         $isPending = GatewayPayments::classify($this->acceptedStatus) === GatewayPayments::OUTCOME_PENDING;
-        $this->setAttemptState(
+
+        if (!$this->setAttemptState(
             $isPending ? AttemptStore::STATE_PLACED : AttemptStore::STATE_COMPLETED,
             ['order_id' => (int)$order->getEntityId(), 'increment_id' => (string)$order->getIncrementId()]
-        );
+        )) {
+            $this->psrLogger->critical('Checkout.com: order placed but its payment attempt could not be updated', [
+                'attempt_id' => $this->attempt['attempt_id'],
+                'order_increment' => $order->getIncrementId(),
+            ]);
+        }
 
         try {
             $this->paymentAttempt->remember((int)$this->attempt['attempt_id']);
@@ -482,10 +621,11 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * Handle an order that failed after the gateway accepted its payment
      *
      * A payment the shopper still has to approve (pending) cannot be voided: the attempt stays on hold and is
-     * reversed by the reconciler if it is approved after all. Otherwise a void (or refund) is requested; the
-     * order and cart are only cleaned up once the gateway confirms it. If it cannot be requested or is
-     * declined, the order is kept for a manual review, the merchant is alerted with a critical log entry and
-     * the shopper is asked to contact the store instead of paying again.
+     * reversed by the reconciler if it is approved after all. Otherwise a void (or refund) is claimed and requested
+     * by this request, which owns the attempt; the order and cart are only cleaned up once the gateway confirms it.
+     * If it cannot be requested or is declined, or another live order exists for the cart, the order is kept for a
+     * manual review, the merchant is alerted with a critical log entry and the shopper is asked to contact the
+     * store instead of paying again.
      *
      * @param Quote $quote
      * @param mixed $order the order this attempt created, if any
@@ -518,7 +658,12 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         ]);
 
         if (GatewayPayments::classify($this->acceptedStatus) !== GatewayPayments::OUTCOME_PENDING) {
-            $this->attempt = $this->attemptReconciler->reverse($this->attempt, $this->acceptedStatus);
+            $this->attempt = $this->attemptReconciler->reverse(
+                $this->attempt,
+                $this->acceptedStatus,
+                true,
+                $this->ownerToken
+            );
         }
 
         return $this->getHoldMessage($this->attempt)
@@ -526,28 +671,38 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     }
 
     /**
-     * Change the state of the current attempt, without failing the shopper's request
+     * Change the state of the current attempt as its owner, without failing the shopper's request
      *
      * @param string $state
      * @param array $data
-     * @return void
+     * @return bool whether the change was applied
      */
-    private function setAttemptState(string $state, array $data = []): void
+    private function setAttemptState(string $state, array $data = []): bool
     {
         if ($this->attempt === null) {
-            return;
+            return false;
         }
 
         try {
             $attemptId = (int)$this->attempt['attempt_id'];
-            $this->attemptStore->transition($attemptId, [$this->attempt['state']], $state, $data);
+            $changed = $this->attemptStore->transition(
+                $attemptId,
+                [$this->attempt['state']],
+                $state,
+                $data,
+                $this->ownerToken
+            );
             $this->attempt = $this->attemptStore->get($attemptId) ?? $this->attempt;
+
+            return $changed;
         } catch (Throwable $e) {
             $this->psrLogger->error('Checkout.com: payment attempt state could not be saved', [
                 'attempt_id' => $this->attempt['attempt_id'],
                 'state' => $state,
                 'error' => $e->getMessage(),
             ]);
+
+            return false;
         }
     }
 
@@ -569,12 +724,17 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                 'A payment for this cart is still waiting for confirmation. Please do not pay again; you will'
                 . ' receive an email once it is confirmed.'
             ),
-            AttemptStore::STATE_REVERSAL_PENDING => __(
+            AttemptStore::STATE_REVERSING, AttemptStore::STATE_REVERSAL_PENDING => __(
                 'Your order could not be completed, so we are cancelling your payment. Please do not pay again'
                 . ' until the cancellation is confirmed; this usually takes a few minutes.'
             ),
-            AttemptStore::STATE_UNRECONCILED, AttemptStore::STATE_CLEANING, AttemptStore::STATE_CLEANUP_FAILED
-                => $this->getUnreconciledMessage((string)$attempt['reference']),
+            AttemptStore::STATE_UNRECONCILED,
+            AttemptStore::STATE_CLEANING,
+            AttemptStore::STATE_CLEANUP_FAILED,
+            AttemptStore::STATE_NEEDS_RECONCILIATION => $this->getUnreconciledMessage((string)$attempt['reference']),
+            AttemptStore::STATE_COMPLETED => __(
+                'This cart has already been ordered. Please check your orders before paying again.'
+            ),
             AttemptStore::STATE_REVERSED => __(
                 'Your order could not be completed, so your payment was cancelled. Please try again.'
             ),
@@ -791,25 +951,23 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
             $quote->getPayment()->importData(['method' => $paymentMethod]);
         }
 
-        // MB WAY is not supported by the gateway's legacy APM handler: build and send it here, with the
-        // attempt's idempotency key
+        $attemptKey = (string)($this->attempt['idempotency_key'] ?? '');
+
+        // MB WAY is not supported by the gateway's legacy APM handler: build and send it here, with the attempt
+        // key as metadata and idempotency key
         if (($data['source'] ?? null) === 'mbway') {
-            return $this->mbWayPaymentRequest->send(
-                $quote,
-                $data,
-                $amount,
-                $currencyCode,
-                $reference,
-                (string)($this->attempt['idempotency_key'] ?? '')
-            );
+            return $this->mbWayPaymentRequest->send($quote, $data, $amount, $currencyCode, $reference, $attemptKey);
         }
 
         // Get the method id
         $methodId = $quote->getPayment()->getMethodInstance()->getCode();
 
-        // Send the charge request; the gateway's method classes take no idempotency key, so a lost response
-        // is reconciled by reference (AttemptReconciler) before the cart can be paid again
-        return $this->methodHandler->get($methodId)->sendPaymentRequest($data, $amount, $currencyCode, $reference);
+        // Send the charge request. The gateway's method classes take no idempotency key; the attempt key is added
+        // to their metadata (AttemptMetadataPlugin), so a lost response is matched to this attempt by it
+        return $this->attemptContext->run(
+            $attemptKey,
+            fn () => $this->methodHandler->get($methodId)->sendPaymentRequest($data, $amount, $currencyCode, $reference)
+        );
     }
 
     /**

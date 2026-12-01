@@ -15,13 +15,18 @@ use Magento\Framework\DB\Select;
 use Magento\Framework\DB\Sql\Expression;
 
 /**
- * Durable record of every Checkout.com payment attempt, and the retry hold it puts on its quote
+ * Durable record of every Checkout.com payment attempt, the claim it puts on its quote, and who may act on it
  *
- * One row per attempt, keyed by quote id, with the gateway payment id, reference, order and state. While an
- * attempt is in a holding state its quote id is also stored in the unique `active_quote_id` column: a second
- * attempt for the same quote cannot be started (whatever session it comes from) until the first is released.
- * Every state change is a compare-and-set on the current state, so the shopper's request, the status page and
- * the webhook path can race without applying a change twice.
+ * One row per attempt, with the gateway payment id, reference, amount, order and state.
+ *
+ * - Claim: while an attempt is in a holding state, and for good once it produced the quote's paid order
+ *   (completed), its quote id is stored in the unique `active_quote_id` column. A second attempt for the same quote
+ *   fails at insert, whatever session it comes from; a quote that produced an order can never be paid again.
+ * - Owner lease: the place-order request that started the attempt owns it (`owner_token`) until
+ *   `lease_expires_at`. Every state change is a compare-and-set on the current state that is refused while another
+ *   request holds a live lease, so the webhook path, the status page and the cron can never act on an attempt whose
+ *   placement is still running.
+ * - `version` changes on every update, so a compare-and-set reports its row even when no other value changes.
  */
 class AttemptStore
 {
@@ -34,6 +39,11 @@ class AttemptStore
      * Connection the table lives on (the quote tables' connection)
      */
     private const RESOURCE = 'checkout';
+
+    /**
+     * How long the placing request owns its attempt; renewed before the order is created and saved
+     */
+    public const LEASE_SECONDS = 300;
 
     /**
      * The payment request is being sent, or its response was lost: the outcome is unknown
@@ -51,7 +61,7 @@ class AttemptStore
     public const STATE_PLACED = 'placed';
 
     /**
-     * The order was saved and the payment is authorised or captured
+     * The order was saved and the payment is authorised or captured; keeps its claim on the quote for good
      */
     public const STATE_COMPLETED = 'completed';
 
@@ -61,12 +71,17 @@ class AttemptStore
     public const STATE_FAILED = 'failed';
 
     /**
+     * A void or refund was claimed by one request and is being sent to the gateway
+     */
+    public const STATE_REVERSING = 'reversing';
+
+    /**
      * A void or refund was accepted by the gateway (HTTP 202) and is not confirmed yet
      */
     public const STATE_REVERSAL_PENDING = 'reversal_pending';
 
     /**
-     * The confirmed reversal is being followed by the order and cart cleanup
+     * The confirmed outcome is being followed by the order and cart cleanup
      */
     public const STATE_CLEANING = 'cleaning';
 
@@ -76,14 +91,20 @@ class AttemptStore
     public const STATE_REVERSED = 'reversed';
 
     /**
-     * Money may be held without an order: the reversal failed or was declined; needs a manual reconciliation
+     * Money may be held without an order: the reversal failed or was declined; re-checked, may need an operator
      */
     public const STATE_UNRECONCILED = 'unreconciled';
 
     /**
-     * The payment is given back but the attempt's order could not be cancelled or deleted
+     * The payment is given back or not taken, but the attempt's order could not be cancelled or deleted
      */
     public const STATE_CLEANUP_FAILED = 'cleanup_failed';
+
+    /**
+     * No payment, or no payment proven to be this attempt's, could be found, or an order exists that a reversal
+     * could hit: never released automatically, re-checked, and otherwise left to an operator
+     */
+    public const STATE_NEEDS_RECONCILIATION = 'needs_reconciliation';
 
     /**
      * States in which the attempt keeps its quote on hold
@@ -92,16 +113,26 @@ class AttemptStore
         self::STATE_REQUESTED,
         self::STATE_ACCEPTED,
         self::STATE_PLACED,
+        self::STATE_REVERSING,
         self::STATE_REVERSAL_PENDING,
         self::STATE_CLEANING,
         self::STATE_UNRECONCILED,
         self::STATE_CLEANUP_FAILED,
+        self::STATE_NEEDS_RECONCILIATION,
     ];
 
     /**
      * Columns a state change may also write
      */
-    private const UPDATABLE_COLUMNS = ['payment_id', 'order_id', 'increment_id', 'reversal_action_id'];
+    private const UPDATABLE_COLUMNS = [
+        'payment_id',
+        'order_id',
+        'increment_id',
+        'reversal_action_id',
+        'reference',
+        'amount_minor',
+        'currency',
+    ];
 
     /**
      * @param ResourceConnection $resourceConnection
@@ -112,39 +143,33 @@ class AttemptStore
     }
 
     /**
-     * Start an attempt and put its quote on hold
+     * Start an attempt, claim its quote and make the calling request its owner
+     *
+     * Called before an order number is reserved or an order is created: the reference, order and amount are added
+     * with bind() once they exist.
      *
      * @param int $quoteId
      * @param int $storeId
-     * @param string $reference payment reference (order number)
      * @param string $method payment method code
      * @param string|null $source APM source, e.g. mbway
-     * @param int|null $orderId order created before the payment (order-first mode)
-     * @param string|null $incrementId its order number
+     * @param string $ownerToken token of the calling request
      * @return array the attempt
-     * @throws AttemptInProgressException when another attempt holds the quote
+     * @throws AttemptInProgressException when another attempt holds or has completed the quote
      */
-    public function start(
-        int $quoteId,
-        int $storeId,
-        string $reference,
-        string $method,
-        ?string $source,
-        ?int $orderId = null,
-        ?string $incrementId = null
-    ): array {
+    public function start(int $quoteId, int $storeId, string $method, ?string $source, string $ownerToken): array
+    {
         $connection = $this->resourceConnection->getConnection(self::RESOURCE);
         $row = [
             'quote_id' => $quoteId,
             'active_quote_id' => $quoteId,
             'store_id' => $storeId,
-            'reference' => $reference,
-            'idempotency_key' => $this->createIdempotencyKey($quoteId, $reference),
+            'reference' => '',
+            'idempotency_key' => self::createAttemptKey($quoteId),
             'method' => $method,
             'source' => $source,
-            'order_id' => $orderId,
-            'increment_id' => $incrementId,
             'state' => self::STATE_REQUESTED,
+            'owner_token' => $ownerToken,
+            'lease_expires_at' => $this->leaseExpiry(),
         ];
 
         try {
@@ -165,18 +190,18 @@ class AttemptStore
      */
     public function get(int $attemptId): ?array
     {
-        return $this->fetchOne('attempt_id = ?', $attemptId);
+        return $this->fetch($this->select()->where('attempt_id = ?', $attemptId));
     }
 
     /**
-     * Get the attempt holding a quote
+     * Get the attempt holding a quote, or the completed attempt that produced its order
      *
      * @param int $quoteId
      * @return array|null
      */
     public function getOpenForQuote(int $quoteId): ?array
     {
-        return $this->fetchOne('active_quote_id = ?', $quoteId);
+        return $this->fetch($this->select()->where('active_quote_id = ?', $quoteId));
     }
 
     /**
@@ -194,8 +219,27 @@ class AttemptStore
         return $this->fetch(
             $this->select()
                 ->where('payment_id = ?', $paymentId)
-                ->where('active_quote_id IS NOT NULL')
+                ->where('state IN (?)', self::HOLDING_STATES)
                 ->order('attempt_id DESC')
+        );
+    }
+
+    /**
+     * Get the holding attempt with an attempt key (the `magebit_attempt` payment metadata)
+     *
+     * @param string $attemptKey
+     * @return array|null
+     */
+    public function getOpenByAttemptKey(string $attemptKey): ?array
+    {
+        if ($attemptKey === '') {
+            return null;
+        }
+
+        return $this->fetch(
+            $this->select()
+                ->where('idempotency_key = ?', $attemptKey)
+                ->where('state IN (?)', self::HOLDING_STATES)
         );
     }
 
@@ -215,35 +259,126 @@ class AttemptStore
     }
 
     /**
-     * Change the state of an attempt if it is still in one of the expected states
+     * Change the state of an attempt if it is still in one of the expected states and nobody else owns it
      *
-     * Releases the quote when the new state is not a holding state.
+     * Refused while another request holds a live lease on the attempt. Releases the quote when the new state is
+     * neither a holding state nor completed.
      *
      * @param int $attemptId
      * @param string[] $fromStates
      * @param string $toState
-     * @param array $data values of payment_id, order_id, increment_id or reversal_action_id to write as well
-     * @return bool whether the attempt was in an expected state and was changed
+     * @param array $data values of the UPDATABLE_COLUMNS to write as well
+     * @param string|null $ownerToken token of the calling request, when it owns the attempt
+     * @param int $minIdleSeconds only when the attempt was not changed for at least this long (stale claims)
+     * @return bool whether the change was applied
      */
-    public function transition(int $attemptId, array $fromStates, string $toState, array $data = []): bool
-    {
+    public function transition(
+        int $attemptId,
+        array $fromStates,
+        string $toState,
+        array $data = [],
+        ?string $ownerToken = null,
+        int $minIdleSeconds = 0
+    ): bool {
         $values = array_intersect_key($data, array_flip(self::UPDATABLE_COLUMNS));
         $values['state'] = $toState;
+        $values['version'] = new Expression('version + 1');
+        $values['next_check_at'] = null;
 
-        if (!in_array($toState, self::HOLDING_STATES, true)) {
+        if (!in_array($toState, self::HOLDING_STATES, true) && $toState !== self::STATE_COMPLETED) {
             $values['active_quote_id'] = null;
         }
 
-        $connection = $this->resourceConnection->getConnection(self::RESOURCE);
+        $where = [
+            'attempt_id = ?' => $attemptId,
+            'state IN (?)' => $fromStates,
+        ];
+        $where[] = $this->notLeasedByOtherCondition($ownerToken);
 
-        return $connection->update(
+        if ($minIdleSeconds > 0) {
+            $where['updated_at <= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? SECOND)'] = $minIdleSeconds;
+        }
+
+        return $this->resourceConnection->getConnection(self::RESOURCE)->update($this->getTable(), $values, $where) > 0;
+    }
+
+    /**
+     * Extend the owner's lease, while it still owns the attempt in one of the given states
+     *
+     * @param int $attemptId
+     * @param string $ownerToken
+     * @param string[] $states
+     * @return bool false when the lease was lost (expired and taken over) or the state changed
+     */
+    public function renewLease(int $attemptId, string $ownerToken, array $states): bool
+    {
+        return $this->resourceConnection->getConnection(self::RESOURCE)->update(
             $this->getTable(),
-            $values,
+            ['lease_expires_at' => $this->leaseExpiry(), 'version' => new Expression('version + 1')],
             [
                 'attempt_id = ?' => $attemptId,
-                'state IN (?)' => $fromStates,
+                'owner_token = ?' => $ownerToken,
+                'state IN (?)' => $states,
             ]
         ) > 0;
+    }
+
+    /**
+     * End the owner's lease: from now on the reconciler may act on the attempt
+     *
+     * @param int $attemptId
+     * @param string $ownerToken
+     * @return void
+     */
+    public function releaseLease(int $attemptId, string $ownerToken): void
+    {
+        $this->resourceConnection->getConnection(self::RESOURCE)->update(
+            $this->getTable(),
+            ['owner_token' => null, 'lease_expires_at' => null, 'version' => new Expression('version + 1')],
+            ['attempt_id = ?' => $attemptId, 'owner_token = ?' => $ownerToken]
+        );
+    }
+
+    /**
+     * Put off the next background check of an attempt that is still holding
+     *
+     * @param int $attemptId
+     * @param int $delaySeconds
+     * @return void
+     */
+    public function scheduleRecheck(int $attemptId, int $delaySeconds): void
+    {
+        $this->resourceConnection->getConnection(self::RESOURCE)->update(
+            $this->getTable(),
+            [
+                'check_count' => new Expression('check_count + 1'),
+                'next_check_at' => new Expression(
+                    sprintf('DATE_ADD(CURRENT_TIMESTAMP, INTERVAL %d SECOND)', max(0, $delaySeconds))
+                ),
+                'version' => new Expression('version + 1'),
+            ],
+            ['attempt_id = ?' => $attemptId]
+        );
+    }
+
+    /**
+     * Get holding attempts that no request owns, unchanged for a while and due for a background check
+     *
+     * @param int $minIdleSeconds
+     * @param int $limit
+     * @return array[]
+     */
+    public function getDueForReconciliation(int $minIdleSeconds, int $limit): array
+    {
+        $select = $this->select()
+            ->where('state IN (?)', self::HOLDING_STATES)
+            ->where($this->notLeasedByOtherCondition(null))
+            ->where('next_check_at IS NULL OR next_check_at <= CURRENT_TIMESTAMP')
+            ->where('updated_at <= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? SECOND)', $minIdleSeconds)
+            ->order('attempt_id ASC')
+            ->limit($limit);
+
+        return $this->resourceConnection->getConnection(self::RESOURCE)->fetchAll($select);
     }
 
     /**
@@ -258,33 +393,62 @@ class AttemptStore
     }
 
     /**
-     * Create the idempotency key of an attempt's requests
+     * Whether another request than the given owner holds a live lease on the attempt
      *
-     * Unique per attempt; the requests of one attempt (payment, void, refund) derive their keys from it.
+     * @param array $attempt as returned by this store (with `lease_active`)
+     * @param string|null $ownerToken
+     * @return bool
+     */
+    public static function isLeasedByOther(array $attempt, ?string $ownerToken): bool
+    {
+        return !empty($attempt['lease_active'])
+            && ($ownerToken === null || ($attempt['owner_token'] ?? null) !== $ownerToken);
+    }
+
+    /**
+     * Create the unique key of an attempt
+     *
+     * Sent as `magebit_attempt` in the payment's metadata, and the base of the idempotency keys of the attempt's
+     * requests (payment, void, refund).
      *
      * @param int $quoteId
-     * @param string $reference
      * @return string
      */
-    private function createIdempotencyKey(int $quoteId, string $reference): string
+    public static function createAttemptKey(int $quoteId): string
     {
-        return sprintf('mbcko-%d-%s-%s', $quoteId, substr(hash('sha256', $reference), 0, 8), bin2hex(random_bytes(8)));
+        return sprintf('mbcko-%d-%s', $quoteId, bin2hex(random_bytes(12)));
     }
 
     /**
-     * Fetch one attempt
+     * SQL condition: no other request than the given owner holds a live lease
      *
-     * @param string $condition
-     * @param int $value
-     * @return array|null
+     * @param string|null $ownerToken
+     * @return string
      */
-    private function fetchOne(string $condition, int $value): ?array
+    private function notLeasedByOtherCondition(?string $ownerToken): string
     {
-        return $this->fetch($this->select()->where($condition, $value));
+        $connection = $this->resourceConnection->getConnection(self::RESOURCE);
+        $condition = 'owner_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= CURRENT_TIMESTAMP';
+
+        if ($ownerToken !== null && $ownerToken !== '') {
+            $condition .= $connection->quoteInto(' OR owner_token = ?', $ownerToken);
+        }
+
+        return '(' . $condition . ')';
     }
 
     /**
-     * Select attempts with their age in seconds, computed by the database so the clock and time zone are its own
+     * Expression of a new lease's expiry, on the database's clock
+     *
+     * @return Expression
+     */
+    private function leaseExpiry(): Expression
+    {
+        return new Expression(sprintf('DATE_ADD(CURRENT_TIMESTAMP, INTERVAL %d SECOND)', self::LEASE_SECONDS));
+    }
+
+    /**
+     * Select attempts with their age, idle time, start time and lease, computed on the database's clock
      *
      * @return Select
      */
@@ -292,7 +456,15 @@ class AttemptStore
     {
         return $this->resourceConnection->getConnection(self::RESOURCE)->select()->from(
             $this->getTable(),
-            ['*', 'age_seconds' => new Expression('TIMESTAMPDIFF(SECOND, created_at, CURRENT_TIMESTAMP)')]
+            [
+                '*',
+                'age_seconds' => new Expression('TIMESTAMPDIFF(SECOND, created_at, CURRENT_TIMESTAMP)'),
+                'idle_seconds' => new Expression('TIMESTAMPDIFF(SECOND, updated_at, CURRENT_TIMESTAMP)'),
+                'started_at_ts' => new Expression('UNIX_TIMESTAMP(created_at)'),
+                'lease_active' => new Expression(
+                    'IF(owner_token IS NOT NULL AND lease_expires_at > CURRENT_TIMESTAMP, 1, 0)'
+                ),
+            ]
         );
     }
 

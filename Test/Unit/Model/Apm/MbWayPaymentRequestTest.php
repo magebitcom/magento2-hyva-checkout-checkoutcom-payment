@@ -9,7 +9,9 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Test\Unit\Model\Apm;
 
+use Checkout\CheckoutApiException;
 use Checkout\Common\CustomerRequest;
+use Checkout\HttpMetadata;
 use Checkout\JsonSerializer;
 use Checkout\Payments\PaymentsClient;
 use Checkout\Payments\Request\PaymentRequest;
@@ -20,6 +22,7 @@ use CheckoutCom\Magento2\Helper\Utilities;
 use CheckoutCom\Magento2\Model\Service\ApiHandlerService;
 use CheckoutCom\Magento2\Model\Service\QuoteHandlerService;
 use Magebit\CheckoutComPayment\Model\Apm\MbWayPaymentRequest;
+use Magebit\CheckoutComPayment\Model\Payment\GatewayAmount;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Quote\Model\Quote;
 use Magento\Store\Api\Data\StoreInterface;
@@ -75,7 +78,7 @@ class MbWayPaymentRequestTest extends TestCase
         $response = $this->createRequest()->send(
             $quote,
             ['methodId' => 'checkoutcom_apm', 'source' => 'mbway', 'country_code' => '351', 'number' => '912345678'],
-            12.5,
+            10.03,
             'EUR',
             '000000100',
             'mbcko-7-key'
@@ -85,7 +88,8 @@ class MbWayPaymentRequestTest extends TestCase
 
         $body = json_decode((new JsonSerializer())->serialize($sent), true);
         $this->assertSame(['type' => 'mbway'], $body['source']);
-        $this->assertSame(1250, $body['amount']);
+        // Integer minor units: 10.03 * 100 is 1002.9999999999999 in floating point
+        $this->assertSame(1003, $body['amount']);
         $this->assertSame('EUR', $body['currency']);
         $this->assertSame('000000100', $body['reference']);
         $this->assertFalse($body['capture']);
@@ -106,6 +110,34 @@ class MbWayPaymentRequestTest extends TestCase
         $this->assertSame('Payment request from Shop', $body['description']);
     }
 
+    public function testAnUnknownOutcomeIsResentOnceWithTheSameIdempotencyKey(): void
+    {
+        $bodies = [];
+        $this->payments->expects($this->exactly(2))->method('requestPayment')
+            ->with($this->isInstanceOf(PaymentRequest::class), 'mbcko-7-key')
+            ->willReturnCallback(function (PaymentRequest $request) use (&$bodies) {
+                $bodies[] = (new JsonSerializer())->serialize($request);
+
+                if (count($bodies) === 1) {
+                    throw $this->apiException(504);
+                }
+
+                return ['id' => 'pay_1', 'status' => 'Pending'];
+            });
+
+        $this->assertSame(['id' => 'pay_1', 'status' => 'Pending'], $this->send());
+        // The same logical charge
+        $this->assertSame($bodies[0], $bodies[1]);
+    }
+
+    public function testARefusedRequestIsNotResent(): void
+    {
+        $this->payments->expects($this->once())->method('requestPayment')->willThrowException($this->apiException(422));
+        $this->expectException(CheckoutApiException::class);
+
+        $this->send();
+    }
+
     public function testRefusesAnotherCurrencyBeforeSending(): void
     {
         $this->payments->expects($this->never())->method('requestPayment');
@@ -122,6 +154,26 @@ class MbWayPaymentRequestTest extends TestCase
         );
     }
 
+    private function send(): array
+    {
+        return $this->createRequest()->send(
+            $this->createMock(Quote::class),
+            ['country_code' => '351', 'number' => '912345678'],
+            10.03,
+            'EUR',
+            '000000100',
+            'mbcko-7-key'
+        );
+    }
+
+    private function apiException(int $status): CheckoutApiException
+    {
+        $exception = new CheckoutApiException('status ' . $status);
+        $exception->http_metadata = new HttpMetadata('', $status, [], '1.1');
+
+        return $exception;
+    }
+
     private function createRequest(): MbWayPaymentRequest
     {
         $config = $this->createMock(Config::class);
@@ -130,11 +182,12 @@ class MbWayPaymentRequestTest extends TestCase
         $config->method('getStoreName')->willReturn('Shop');
         $config->method('getValue')->with('channel_id')->willReturn('pc_1');
 
+        // As the gateway converts: a float, e.g. 1002.9999999999999 for 10.03
         $quoteHandler = $this->createMock(QuoteHandlerService::class);
-        $quoteHandler->method('amountToGateway')->willReturnCallback(fn (float $amount) => (int)round($amount * 100));
+        $quoteHandler->method('amountToGateway')->willReturnCallback(fn (float $amount) => $amount * 100);
 
         $utilities = $this->createMock(Utilities::class);
-        $utilities->method('formatDecimals')->willReturnArgument(0);
+        $utilities->method('formatDecimals')->willReturnCallback(fn ($amount) => round($amount * 100) / 100);
         $utilities->method('objectToArray')->willReturn([]);
 
         $store = $this->createMock(StoreInterface::class);
@@ -144,7 +197,7 @@ class MbWayPaymentRequestTest extends TestCase
 
         return new MbWayPaymentRequest(
             $this->api,
-            $quoteHandler,
+            new GatewayAmount($quoteHandler, $utilities),
             $config,
             $utilities,
             $storeManager,

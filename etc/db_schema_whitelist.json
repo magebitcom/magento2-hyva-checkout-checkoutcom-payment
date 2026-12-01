@@ -15,15 +15,24 @@
             "state": true,
             "reversal_action_id": true,
             "created_at": true,
-            "updated_at": true
+            "updated_at": true,
+            "amount_minor": true,
+            "currency": true,
+            "owner_token": true,
+            "lease_expires_at": true,
+            "version": true,
+            "check_count": true,
+            "next_check_at": true
         },
         "index": {
             "MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_QUOTE_ID": true,
-            "MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_PAYMENT_ID": true
+            "MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_PAYMENT_ID": true,
+            "MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_STATE": true
         },
         "constraint": {
             "PRIMARY": true,
-            "MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_ACTIVE_QUOTE_ID": true
+            "MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_ACTIVE_QUOTE_ID": true,
+            "MAGEBIT_CHECKOUTCOM_PAYMENT_ATTEMPT_IDEMPOTENCY_KEY": true
         }
     }
 }

@@ -25,12 +25,18 @@ use Hyva\Checkout\Model\Magewire\Payment\AbstractOrderData;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApm;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComCard;
 use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
+use Magebit\CheckoutComPayment\Model\Apm\MbWayAvailability;
 use Magebit\CheckoutComPayment\Model\Apm\MbWayPaymentRequest;
+use Magebit\CheckoutComPayment\Model\Attempt\AttemptContext;
+use Magebit\CheckoutComPayment\Model\Attempt\AttemptOrders;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptReconciler;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptStore;
 use Magebit\CheckoutComPayment\Model\Attempt\FailedAttemptCleaner;
 use Magebit\CheckoutComPayment\Model\Attempt\GatewayPayments;
+use Magebit\CheckoutComPayment\Model\Attempt\QuotePlacementGuard;
+use Magebit\CheckoutComPayment\Model\Attempt\StoreScope;
 use Magebit\CheckoutComPayment\Model\Magewire\Payment\CheckoutComPlaceOrderService;
+use Magebit\CheckoutComPayment\Model\Payment\GatewayAmount;
 use Magebit\CheckoutComPayment\Model\Payment\PaymentReversal;
 use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
 use Magebit\CheckoutComPayment\Model\Session\PaymentAttempt;
@@ -40,11 +46,13 @@ use Magebit\CheckoutComPayment\ViewModel\MbWay;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Exception\CouldNotSaveException;
 use Magento\Framework\Exception\LocalizedException;
+use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Framework\Serialize\Serializer\Json;
 use Magento\Payment\Model\MethodInterface;
 use Magento\Quote\Api\CartManagementInterface;
 use Magento\Quote\Model\Quote;
 use Magento\Quote\Model\Quote\Payment as QuotePayment;
+use Magento\Sales\Api\OrderManagementInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
 use Magento\Store\Api\Data\StoreInterface;
@@ -83,7 +91,13 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
     private Utilities|MockObject $utilities;
     private InMemoryAttemptStore $store;
     private StoreManagerInterface|MockObject $storeManager;
+    private AttemptOrders|MockObject $attemptOrders;
+    private QuotePlacementGuard|MockObject $placementGuard;
+    private AttemptContext $attemptContext;
     private array $calls = [];
+    private string $orderState = 'new';
+    private bool $orderDeleted = false;
+    private ?Order $lastOrder = null;
 
     protected function setUp(): void
     {
@@ -104,6 +118,18 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->orderStatusHandler = $this->createMock(OrderStatusHandlerService::class);
         $this->gatewayMethod = $this->createMock(CardPaymentMethod::class);
         $this->orderRepository = $this->createMock(OrderRepositoryInterface::class);
+        $this->orderRepository->method('get')->willReturnCallback(function () {
+            if ($this->orderDeleted || $this->lastOrder === null) {
+                throw new NoSuchEntityException(__('gone'));
+            }
+
+            return $this->lastOrder;
+        });
+        $this->attemptOrders = $this->createMock(AttemptOrders::class);
+        $this->attemptOrders->method('findLiveOrders')->willReturn([]);
+        $this->placementGuard = $this->createMock(QuotePlacementGuard::class);
+        $this->placementGuard->method('run')->willReturnCallback(fn ($quote, callable $placement) => $placement());
+        $this->attemptContext = new AttemptContext();
         $this->quoteRestorer = $this->createMock(AttemptQuoteRestorer::class);
         $this->quoteRestorer->method('restore')->willReturnCallback(function () {
             $this->calls[] = 'restore';
@@ -139,8 +165,88 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->assertSame(AttemptStore::STATE_COMPLETED, $this->store->stateOf());
         $this->assertSame('pay_1', $this->store->rows[1]['payment_id']);
         $this->assertSame(self::ORDER_ENTITY_ID, $this->store->rows[1]['order_id']);
-        $this->assertNull($this->store->getOpenForQuote(self::QUOTE_ID));
+        $this->assertSame(1000, $this->store->rows[1]['amount_minor']);
+        $this->assertSame('EUR', $this->store->rows[1]['currency']);
         $this->assertSame(1, $this->session->values[PaymentAttempt::SESSION_KEY]);
+        // The request's lease ends with it
+        $this->assertNull($this->store->rows[1]['owner_token']);
+    }
+
+    public function testACompletedAttemptKeepsItsClaimSoTheQuoteIsNeverChargedAgain(): void
+    {
+        $this->usePaymentFirst();
+        $this->gatewayMethod->expects($this->once())->method('sendPaymentRequest')->willReturn($this->accepted());
+        $this->orderHandler->method('handleOrder')->willReturn($this->createOrder());
+
+        $this->createService()->placeOrder($this->createQuote());
+
+        // A stale second request for the same quote, from any session, is refused before any payment
+        $this->session = $this->createSession();
+        $this->assertRefused('This cart has already been ordered. Please check your orders before paying again.');
+        $this->assertSame(AttemptStore::STATE_COMPLETED, $this->store->getOpenForQuote(self::QUOTE_ID)['state']);
+        $this->assertCount(1, $this->store->rows);
+    }
+
+    public function testEveryPlacementRunsInsideThePlacementGuard(): void
+    {
+        $this->usePaymentFirst();
+        $this->placementGuard = $this->createMock(QuotePlacementGuard::class);
+        $this->placementGuard->expects($this->once())->method('run')->willThrowException(
+            new LocalizedException(__('Your order is already being placed. Please wait a moment and do not pay again.'))
+        );
+        $this->gatewayMethod->expects($this->never())->method('sendPaymentRequest');
+        $this->quoteHandler->expects($this->never())->method('getReference');
+
+        $this->assertRefused('Your order is already being placed. Please wait a moment and do not pay again.');
+        $this->assertSame([], $this->store->rows);
+    }
+
+    public function testTheQuoteIsClaimedBeforeAnOrderNumberIsReserved(): void
+    {
+        $this->usePaymentFirst();
+        $this->quoteHandler = $this->createMock(QuoteHandlerService::class);
+        $this->quoteHandler->method('isQuote')->willReturn(true);
+        $this->quoteHandler->method('getReference')->willReturnCallback(function () {
+            // The claim exists before the number is reserved
+            $this->assertSame(AttemptStore::STATE_REQUESTED, $this->store->getOpenForQuote(self::QUOTE_ID)['state']);
+            return self::RESERVED_ID;
+        });
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->accepted());
+        $this->orderHandler->method('handleOrder')->willReturn($this->createOrder());
+
+        $this->createService()->placeOrder($this->createQuote());
+    }
+
+    public function testCardRequestsCarryTheAttemptKeyInTheirMetadataContext(): void
+    {
+        $this->usePaymentFirst();
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturnCallback(function () {
+            $this->calls[] = $this->attemptContext->getAttemptKey();
+            return $this->accepted();
+        });
+        $this->orderHandler->method('handleOrder')->willReturn($this->createOrder());
+
+        $this->createService()->placeOrder($this->createQuote());
+
+        $this->assertSame(['key-1'], $this->calls);
+        $this->assertNull($this->attemptContext->getAttemptKey());
+    }
+
+    public function testALostLeaseNeverCreatesTheOrderNorReverses(): void
+    {
+        $this->usePaymentFirst();
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturnCallback(function () {
+            // While the request waited, its lease ran out and another request took the attempt over
+            $this->store->rows[1]['owner_token'] = 'other-request';
+            $this->store->rows[1]['state'] = AttemptStore::STATE_REVERSING;
+            return $this->accepted();
+        });
+        $this->orderHandler->expects($this->never())->method('handleOrder');
+        $this->paymentReversal->expects($this->never())->method('reverse');
+        $this->quoteRestorer->expects($this->never())->method('restore');
+
+        $this->assertRefused(self::REVERSAL_PENDING);
+        $this->assertSame(AttemptStore::STATE_REVERSING, $this->store->stateOf());
     }
 
     public function testDeclineInPaymentFirstModeNeverRestoresAnotherOrdersCart(): void
@@ -169,6 +275,7 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->orderStatusHandler->expects($this->once())->method('handleFailedPayment')->with($order)
             ->willReturnCallback(function () {
                 $this->calls[] = 'cancel';
+                $this->orderState = Order::STATE_CANCELED;
             });
 
         $this->assertRefused('Your payment was declined.');
@@ -201,7 +308,7 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->orderRepository->method('save')->willThrowException(new CouldNotSaveException(__('db down')));
 
         $this->paymentReversal->expects($this->once())->method('reverse')
-            ->with('pay_1', 'Authorized', self::RESERVED_ID, 'key-1')
+            ->with('pay_1', 'Authorized', self::RESERVED_ID, 'key-1', self::STORE_ID)
             ->willReturn(['result' => PaymentReversal::RESULT_REQUESTED, 'type' => 'void', 'action_id' => 'act_1']);
         // HTTP 202 is only an acknowledgement: the action has no outcome yet
         $this->gatewayPayments->method('getActionOutcome')->with('pay_1', 'act_1')
@@ -228,7 +335,6 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $order = $this->createOrder();
         $this->orderHandler->method('handleOrder')->willReturn($order);
         $this->orderRepository->method('save')->willThrowException(new CouldNotSaveException(__('db down')));
-        $this->orderRepository->method('get')->with(self::ORDER_ENTITY_ID)->willReturn($order);
 
         $this->paymentReversal->method('reverse')
             ->willReturn(['result' => PaymentReversal::RESULT_REQUESTED, 'type' => 'void', 'action_id' => 'act_1']);
@@ -236,6 +342,7 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->orderHandler->expects($this->once())->method('deleteOrder')->with($order)
             ->willReturnCallback(function () {
                 $this->calls[] = 'delete';
+                $this->orderDeleted = true;
             });
         $this->psrLogger->expects($this->never())->method('critical');
 
@@ -303,15 +410,15 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->assertSame(AttemptStore::STATE_ACCEPTED, $this->store->stateOf());
     }
 
-    public function testLostPaymentResponseHoldsTheCartUntilTheLookupFindsNothing(): void
+    public function testLostPaymentResponseIsNeverReleasedBecauseTheLookupFindsNothing(): void
     {
         $this->usePaymentFirst();
-        $this->gatewayMethod->expects($this->exactly(2))->method('sendPaymentRequest')->willReturnOnConsecutiveCalls(
-            $this->throwException(new CheckoutApiException('cURL error 28: timed out')),
-            self::VALID + ['status' => 'Declined']
-        );
+        $this->gatewayMethod->expects($this->once())->method('sendPaymentRequest')
+            ->willThrowException(new CheckoutApiException('cURL error 28: timed out'));
         $this->gatewayPayments->expects($this->exactly(3))->method('findByReference')
-            ->with(self::RESERVED_ID)->willReturn([]);
+            ->with(self::RESERVED_ID, self::STORE_ID)->willReturn([]);
+        $this->psrLogger->expects($this->once())->method('critical')
+            ->with($this->stringContains('no payment of an attempt with an unknown outcome could be found'));
 
         $this->assertRefused(self::UNKNOWN);
         $this->assertSame(AttemptStore::STATE_REQUESTED, $this->store->stateOf());
@@ -319,10 +426,11 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         // Within the grace period nothing found does not release the hold
         $this->assertRefused(self::UNKNOWN);
 
-        // Still nothing after the grace period: the payment was never created, the cart may be paid again
+        // Still nothing after the grace period: the hold stays, for a manual reconciliation
         $this->store->ageSeconds = AttemptReconciler::UNKNOWN_OUTCOME_GRACE_SECONDS;
-        $this->assertRefused('Your payment was declined.');
-        $this->assertSame(AttemptStore::STATE_FAILED, $this->store->stateOf(1));
+        $this->assertRefused(str_replace('000000200', self::RESERVED_ID, self::UNRECONCILED));
+        $this->assertSame(AttemptStore::STATE_NEEDS_RECONCILIATION, $this->store->stateOf(1));
+        $this->assertCount(1, $this->store->rows);
     }
 
     public function testLostPaymentResponseThatWasTakenIsReversed(): void
@@ -334,13 +442,38 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->gatewayPayments->method('findByReference')
             ->willReturn([['id' => 'pay_9', 'status' => 'Authorized', 'reference' => self::RESERVED_ID]]);
         $this->paymentReversal->expects($this->once())->method('reverse')
-            ->with('pay_9', 'Authorized', self::RESERVED_ID, 'key-1')
+            ->with('pay_9', 'Authorized', self::RESERVED_ID, 'key-1', self::STORE_ID)
             ->willReturn(['result' => PaymentReversal::RESULT_REQUESTED, 'type' => 'void', 'action_id' => 'act_9']);
         $this->gatewayPayments->method('getActionOutcome')->willReturn(GatewayPayments::OUTCOME_PENDING);
-        $this->gatewayPayments->method('getDetails')->willReturn(['status' => 'Authorized']);
+        $this->gatewayPayments->method('getDetails')->willReturn([
+            'status' => 'Authorized',
+            'reference' => self::RESERVED_ID,
+            'metadata' => ['magebit_attempt' => 'key-1'],
+        ]);
 
         $this->assertRefused(self::REVERSAL_PENDING);
         $this->assertSame(AttemptStore::STATE_REVERSAL_PENDING, $this->store->stateOf());
+    }
+
+    public function testAnotherAttemptsPaymentWithTheSameReferenceIsNeverRefunded(): void
+    {
+        $this->usePaymentFirst();
+        $this->gatewayMethod->method('sendPaymentRequest')->willThrowException($this->apiException(502));
+        $this->gatewayPayments->method('findByReference')
+            ->willReturn([['id' => 'pay_old', 'status' => 'Captured', 'reference' => self::RESERVED_ID]]);
+        // An older payment that reused the order number: another attempt's key in its metadata
+        $this->gatewayPayments->method('getDetails')->with('pay_old')->willReturn([
+            'status' => 'Captured',
+            'reference' => self::RESERVED_ID,
+            'amount' => 1000,
+            'currency' => 'EUR',
+            'metadata' => ['magebit_attempt' => 'key-of-an-older-attempt'],
+        ]);
+        $this->paymentReversal->expects($this->never())->method('reverse');
+
+        $this->assertRefused(self::UNKNOWN);
+        $this->assertSame(AttemptStore::STATE_REQUESTED, $this->store->stateOf());
+        $this->assertNull($this->store->rows[1]['payment_id']);
     }
 
     public function testRefusedPaymentRequestReleasesTheCart(): void
@@ -522,18 +655,28 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
             $this->config,
             $this->orderHandler,
             $this->orderStatusHandler,
-            $this->quoteRestorer
+            $this->quoteRestorer,
+            $this->orderRepository,
+            $this->createMock(OrderManagementInterface::class)
         );
+        $storeScope = $this->createMock(StoreScope::class);
+        $storeScope->method('run')->willReturnCallback(fn ($storeId, callable $callable) => $callable());
         $reconciler = new AttemptReconciler(
             $this->store,
             $this->gatewayPayments,
             $this->paymentReversal,
             $cleaner,
             $this->orderRepository,
+            $this->attemptOrders,
+            $storeScope,
             $this->psrLogger,
             2,
             0
         );
+        $gatewayAmount = $this->createMock(GatewayAmount::class);
+        $gatewayAmount->method('toMinorUnits')->willReturnCallback(fn (float $amount) => (int)round($amount * 100));
+        $mbWayAvailability = $this->createMock(MbWayAvailability::class);
+        $mbWayAvailability->method('isAvailable')->willReturn(true);
 
         return new CheckoutComPlaceOrderService(
             storeManager: $this->storeManager,
@@ -558,6 +701,10 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
             attemptReconciler: $reconciler,
             failedAttemptCleaner: $cleaner,
             mbWayPaymentRequest: $this->mbWayRequest,
+            placementGuard: $this->placementGuard,
+            attemptContext: $this->attemptContext,
+            gatewayAmount: $gatewayAmount,
+            mbWayAvailability: $mbWayAvailability,
             orderData: $this->createMock(AbstractOrderData::class)
         );
     }
@@ -595,6 +742,8 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $order->method('getQuoteId')->willReturn(self::QUOTE_ID);
         $order->method('getGrandTotal')->willReturn(10.0);
         $order->method('getOrderCurrencyCode')->willReturn('EUR');
+        $order->method('getState')->willReturnCallback(fn () => $this->orderState);
+        $this->lastOrder = $order;
 
         return $order;
     }

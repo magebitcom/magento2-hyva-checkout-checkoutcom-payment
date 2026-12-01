@@ -13,6 +13,7 @@ use CheckoutCom\Magento2\Controller\Webhook\Callback;
 use CheckoutCom\Magento2\Gateway\Config\Config;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptReconciler;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptStore;
+use Magebit\CheckoutComPayment\Model\Attempt\GatewayPayments;
 use Psr\Log\LoggerInterface;
 use Throwable;
 
@@ -20,7 +21,10 @@ use Throwable;
  * Reconciles the payment attempt a Checkout.com webhook is about, after the gateway has processed the webhook
  *
  * The webhook is only a trigger: it must carry the gateway's private shared key, and the attempt is then moved
- * on from what an authenticated API lookup confirms (AttemptReconciler), never from the payload itself. Covers
+ * on from what an authenticated API lookup confirms (AttemptReconciler), never from the payload itself. The attempt
+ * is found by the attempt key in the payment's metadata (`magebit_attempt`, also for a payment whose response was
+ * lost and whose id the attempt therefore does not know) or by the payment id. An attempt whose place-order request
+ * is still running is left to that request (its lease). Covers
  * payment_approved / payment_captured / payment_declined / payment_expired / payment_canceled for pending
  * payments, and payment_voided / payment_void_declined / payment_refunded / payment_refund_declined for a
  * requested reversal, including webhooks the gateway ignores because the order is already gone.
@@ -52,18 +56,21 @@ class ReconcilePaymentAttemptPlugin
     {
         try {
             $payload = json_decode((string)$subject->getRequest()->getContent(), true);
-            $paymentId = is_array($payload)
-                ? ($payload['data']['payment_id'] ?? $payload['data']['id'] ?? null)
-                : null;
+            $data = is_array($payload) && is_array($payload['data'] ?? null) ? $payload['data'] : [];
+            $paymentId = $data['payment_id'] ?? $data['id'] ?? null;
+            $attemptKey = $data['metadata'][GatewayPayments::ATTEMPT_METADATA_KEY] ?? null;
+            $paymentId = is_string($paymentId) ? $paymentId : '';
+            $attemptKey = is_string($attemptKey) ? $attemptKey : '';
 
-            if (!is_string($paymentId) || $paymentId === '' || !$this->config->isValidAuth('psk')) {
+            if (($paymentId === '' && $attemptKey === '') || !$this->config->isValidAuth('psk')) {
                 return $result;
             }
 
-            $attempt = $this->attemptStore->getOpenByPaymentId($paymentId);
+            $attempt = $this->attemptStore->getOpenByAttemptKey($attemptKey)
+                ?? $this->attemptStore->getOpenByPaymentId($paymentId);
 
             if ($attempt !== null) {
-                $this->reconciler->reconcile($attempt, false);
+                $this->reconciler->reconcile($attempt, false, null, $paymentId);
             }
         } catch (Throwable $e) {
             // Never change the gateway's answer to Checkout.com

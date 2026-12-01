@@ -25,7 +25,8 @@ use Throwable;
  * refused) is refunded in full. Checkout.com answers both with HTTP 202: the request is accepted, not done. The
  * result therefore only says whether a reversal was requested, with its action id; it is confirmed later from
  * the payment's actions (webhook path or status lookup). Every request carries an idempotency key derived from
- * the attempt, so a repeated request cannot reverse twice.
+ * the attempt, so a repeated request cannot reverse twice. The API client is initialised with the credentials of
+ * the attempt's own store, whatever store the current request (webhook, cron, console) runs in.
  */
 class PaymentReversal
 {
@@ -63,10 +64,16 @@ class PaymentReversal
      * @param string $status payment status the gateway returned when it accepted the payment
      * @param string $reference payment reference (order number)
      * @param string $idempotencyKey idempotency key of the attempt
+     * @param int|null $storeId the attempt's store; null for the current store
      * @return array{result: string, type: string|null, action_id: string|null}
      */
-    public function reverse(string $paymentId, string $status, string $reference, string $idempotencyKey): array
-    {
+    public function reverse(
+        string $paymentId,
+        string $status,
+        string $reference,
+        string $idempotencyKey,
+        ?int $storeId = null
+    ): array {
         $failed = ['result' => self::RESULT_FAILED, 'type' => null, 'action_id' => null];
 
         if ($paymentId === '') {
@@ -74,7 +81,10 @@ class PaymentReversal
         }
 
         try {
-            $api = $this->apiHandler->init($this->storeManager->getStore()->getCode(), ScopeInterface::SCOPE_STORE);
+            $api = $this->apiHandler->init(
+                $this->storeManager->getStore($storeId)->getCode(),
+                ScopeInterface::SCOPE_STORE
+            );
             $payments = $api->getCheckoutApi()->getPaymentsClient();
         } catch (Throwable $e) {
             $this->logFailure('init', $paymentId, $reference, $e);

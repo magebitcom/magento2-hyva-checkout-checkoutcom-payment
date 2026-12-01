@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Model\Apm;
 
+use Checkout\CheckoutApiException;
 use Checkout\Common\Phone;
 use Checkout\Payments\Request\PaymentRequest;
 use Checkout\Payments\Request\Source\Apm\RequestMbwaySource;
@@ -17,7 +18,8 @@ use CheckoutCom\Magento2\Helper\Logger as CheckoutComLogger;
 use CheckoutCom\Magento2\Helper\Utilities;
 use CheckoutCom\Magento2\Model\Methods\AlternativePaymentMethod;
 use CheckoutCom\Magento2\Model\Service\ApiHandlerService;
-use CheckoutCom\Magento2\Model\Service\QuoteHandlerService;
+use Magebit\CheckoutComPayment\Model\Attempt\GatewayPayments;
+use Magebit\CheckoutComPayment\Model\Payment\GatewayAmount;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Quote\Api\Data\CartInterface;
 use Magento\Store\Model\ScopeInterface;
@@ -34,6 +36,11 @@ use Magento\Store\Model\StoreManagerInterface;
  * the shopper's phone number under customer.phone as the Checkout.com API expects, and sends it with the
  * gateway's API client. The gateway's webhook handler finds the order by `reference` (the order number), so
  * webhooks for these payments are processed like any other APM payment.
+ *
+ * The amount is sent as integer minor units (GatewayAmount). The attempt key goes into the metadata
+ * (`magebit_attempt`) and is the request's idempotency key; when the request's outcome is unknown (no answer, a
+ * timeout, HTTP 5xx, 408 or 409) the same logical charge is sent once more with the same key, so Checkout.com
+ * answers with the original payment instead of creating a second one.
  */
 class MbWayPaymentRequest
 {
@@ -43,13 +50,18 @@ class MbWayPaymentRequest
     public const CURRENCY = 'EUR';
 
     /**
-     * Payment metadata key carrying the attempt's idempotency key, to match a payment found by reference
+     * Payment metadata key carrying the attempt key, to match a payment found by reference or in a webhook
      */
-    public const ATTEMPT_METADATA_KEY = 'magebit_attempt';
+    public const ATTEMPT_METADATA_KEY = GatewayPayments::ATTEMPT_METADATA_KEY;
+
+    /**
+     * HTTP statuses after which the request may have been processed and is resent with the same key
+     */
+    private const RESEND_HTTP_STATUSES = [0, 408, 409, 500, 502, 503, 504];
 
     /**
      * @param ApiHandlerService $apiHandler
-     * @param QuoteHandlerService $quoteHandler
+     * @param GatewayAmount $gatewayAmount
      * @param Config $config
      * @param Utilities $utilities
      * @param StoreManagerInterface $storeManager
@@ -57,7 +69,7 @@ class MbWayPaymentRequest
      */
     public function __construct(
         private readonly ApiHandlerService $apiHandler,
-        private readonly QuoteHandlerService $quoteHandler,
+        private readonly GatewayAmount $gatewayAmount,
         private readonly Config $config,
         private readonly Utilities $utilities,
         private readonly StoreManagerInterface $storeManager,
@@ -98,7 +110,7 @@ class MbWayPaymentRequest
         $payment->currency = $currency;
         $payment->source = new RequestMbwaySource();
         $payment->capture = $this->config->needsAutoCapture();
-        $payment->amount = $this->quoteHandler->amountToGateway($this->utilities->formatDecimals($amount), $quote);
+        $payment->amount = $this->gatewayAmount->toMinorUnits($amount, $quote);
         $payment->reference = $reference;
         $payment->success_url = $this->config->getStoreUrl() . 'checkout_com/payment/verify';
         $payment->failure_url = $this->config->getStoreUrl() . 'checkout_com/payment/fail';
@@ -142,8 +154,25 @@ class MbWayPaymentRequest
         $payment = $this->build($quote, $data, $amount, $currency, $reference, $attemptKey);
         $this->ckoLogger->additional($this->utilities->objectToArray($payment), 'payment');
 
-        $api = $this->apiHandler->init($this->storeManager->getStore()->getCode(), ScopeInterface::SCOPE_STORE);
+        $api = $this->apiHandler->init(
+            $this->storeManager->getStore($quote->getStoreId())->getCode(),
+            ScopeInterface::SCOPE_STORE
+        );
+        $payments = $api->getCheckoutApi()->getPaymentsClient();
 
-        return $api->getCheckoutApi()->getPaymentsClient()->requestPayment($payment, $attemptKey);
+        try {
+            return $payments->requestPayment($payment, $attemptKey);
+        } catch (CheckoutApiException $e) {
+            $status = $e->http_metadata !== null ? (int)$e->http_metadata->getStatusCode() : 0;
+
+            if ($attemptKey === '' || !in_array($status, self::RESEND_HTTP_STATUSES, true)) {
+                throw $e;
+            }
+
+            // The same logical charge with the same idempotency key: never a second payment
+            $this->ckoLogger->additional('MB WAY payment request outcome unknown, resending with the same key', 'payment');
+
+            return $payments->requestPayment($payment, $attemptKey);
+        }
     }
 }

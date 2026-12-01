@@ -13,7 +13,10 @@ use Magebit\CheckoutComPayment\Model\Attempt\AttemptInProgressException;
 use Magebit\CheckoutComPayment\Model\Attempt\AttemptStore;
 
 /**
- * Attempt store kept in memory, with the same hold and compare-and-set rules as the table
+ * Attempt store kept in memory, with the same claim, lease and compare-and-set rules as the table
+ *
+ * A lease is live while `lease_active` is true (tests expire it by setting it to false). `transitions` records every
+ * applied change, so a test can assert that nothing was changed.
  */
 class InMemoryAttemptStore extends AttemptStore
 {
@@ -28,6 +31,16 @@ class InMemoryAttemptStore extends AttemptStore
     public int $ageSeconds = 0;
 
     /**
+     * @var int
+     */
+    public int $idleSeconds = 0;
+
+    /**
+     * @var array[] applied transitions: [attempt id, from, to]
+     */
+    public array $transitions = [];
+
+    /**
      * Skip the parent constructor
      */
     public function __construct() // phpcs:ignore
@@ -37,15 +50,8 @@ class InMemoryAttemptStore extends AttemptStore
     /**
      * @inheritDoc
      */
-    public function start(
-        int $quoteId,
-        int $storeId,
-        string $reference,
-        string $method,
-        ?string $source,
-        ?int $orderId = null,
-        ?string $incrementId = null
-    ): array {
+    public function start(int $quoteId, int $storeId, string $method, ?string $source, string $ownerToken): array
+    {
         foreach ($this->rows as $row) {
             if ($row['active_quote_id'] === $quoteId) {
                 throw new AttemptInProgressException(__('Another payment for this cart is in progress.'));
@@ -58,15 +64,21 @@ class InMemoryAttemptStore extends AttemptStore
             'quote_id' => $quoteId,
             'active_quote_id' => $quoteId,
             'store_id' => $storeId,
-            'reference' => $reference,
+            'reference' => '',
             'idempotency_key' => 'key-' . $id,
             'payment_id' => null,
             'method' => $method,
             'source' => $source,
-            'order_id' => $orderId,
-            'increment_id' => $incrementId,
+            'order_id' => null,
+            'increment_id' => null,
             'state' => self::STATE_REQUESTED,
             'reversal_action_id' => null,
+            'amount_minor' => null,
+            'currency' => null,
+            'owner_token' => $ownerToken,
+            'lease_active' => true,
+            'check_count' => 0,
+            'started_at_ts' => 1700000000,
         ];
 
         return $this->get($id);
@@ -94,8 +106,15 @@ class InMemoryAttemptStore extends AttemptStore
             'increment_id' => null,
             'state' => self::STATE_PLACED,
             'reversal_action_id' => null,
+            'amount_minor' => 1003,
+            'currency' => 'EUR',
+            'owner_token' => null,
+            'lease_active' => false,
+            'check_count' => 0,
+            'started_at_ts' => 1700000000,
         ];
-        $this->rows[$id]['active_quote_id'] = self::isHolding($this->rows[$id])
+        $state = $this->rows[$id]['state'];
+        $this->rows[$id]['active_quote_id'] = self::isHolding($this->rows[$id]) || $state === self::STATE_COMPLETED
             ? (int)$this->rows[$id]['quote_id']
             : null;
 
@@ -108,7 +127,7 @@ class InMemoryAttemptStore extends AttemptStore
     public function get(int $attemptId): ?array
     {
         return isset($this->rows[$attemptId])
-            ? $this->rows[$attemptId] + ['age_seconds' => $this->ageSeconds]
+            ? $this->rows[$attemptId] + ['age_seconds' => $this->ageSeconds, 'idle_seconds' => $this->idleSeconds]
             : null;
     }
 
@@ -132,7 +151,21 @@ class InMemoryAttemptStore extends AttemptStore
     public function getOpenByPaymentId(string $paymentId): ?array
     {
         foreach (array_reverse($this->rows, true) as $id => $row) {
-            if ($row['payment_id'] === $paymentId && $row['active_quote_id'] !== null) {
+            if ($paymentId !== '' && $row['payment_id'] === $paymentId && self::isHolding($row)) {
+                return $this->get($id);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function getOpenByAttemptKey(string $attemptKey): ?array
+    {
+        foreach ($this->rows as $id => $row) {
+            if ($attemptKey !== '' && $row['idempotency_key'] === $attemptKey && self::isHolding($row)) {
                 return $this->get($id);
             }
         }
@@ -157,25 +190,90 @@ class InMemoryAttemptStore extends AttemptStore
     /**
      * @inheritDoc
      */
-    public function transition(int $attemptId, array $fromStates, string $toState, array $data = []): bool
-    {
-        if (!isset($this->rows[$attemptId]) || !in_array($this->rows[$attemptId]['state'], $fromStates, true)) {
+    public function transition(
+        int $attemptId,
+        array $fromStates,
+        string $toState,
+        array $data = [],
+        ?string $ownerToken = null,
+        int $minIdleSeconds = 0
+    ): bool {
+        $row = $this->rows[$attemptId] ?? null;
+
+        if ($row === null
+            || !in_array($row['state'], $fromStates, true)
+            || self::isLeasedByOther($row, $ownerToken)
+            || $this->idleSeconds < $minIdleSeconds
+        ) {
             return false;
         }
 
-        $row = array_merge(
-            $this->rows[$attemptId],
-            array_intersect_key($data, array_flip(['payment_id', 'order_id', 'increment_id', 'reversal_action_id']))
-        );
+        $from = $row['state'];
+        $row = array_merge($row, array_intersect_key($data, array_flip([
+            'payment_id', 'order_id', 'increment_id', 'reversal_action_id', 'reference', 'amount_minor', 'currency',
+        ])));
         $row['state'] = $toState;
 
-        if (!in_array($toState, self::HOLDING_STATES, true)) {
+        if (!in_array($toState, self::HOLDING_STATES, true) && $toState !== self::STATE_COMPLETED) {
             $row['active_quote_id'] = null;
         }
 
         $this->rows[$attemptId] = $row;
+        $this->transitions[] = [$attemptId, $from, $toState];
 
         return true;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function renewLease(int $attemptId, string $ownerToken, array $states): bool
+    {
+        $row = $this->rows[$attemptId] ?? null;
+
+        if ($row === null || $row['owner_token'] !== $ownerToken || !in_array($row['state'], $states, true)) {
+            return false;
+        }
+
+        $this->rows[$attemptId]['lease_active'] = true;
+
+        return true;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function releaseLease(int $attemptId, string $ownerToken): void
+    {
+        if (($this->rows[$attemptId]['owner_token'] ?? null) === $ownerToken) {
+            $this->rows[$attemptId]['owner_token'] = null;
+            $this->rows[$attemptId]['lease_active'] = false;
+        }
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function scheduleRecheck(int $attemptId, int $delaySeconds): void
+    {
+        $this->rows[$attemptId]['check_count']++;
+        $this->rows[$attemptId]['next_check_in'] = $delaySeconds;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function getDueForReconciliation(int $minIdleSeconds, int $limit): array
+    {
+        $due = [];
+
+        foreach ($this->rows as $id => $row) {
+            if (self::isHolding($row) && empty($row['lease_active']) && $this->idleSeconds >= $minIdleSeconds) {
+                $due[] = $this->get($id);
+            }
+        }
+
+        return array_slice($due, 0, $limit);
     }
 
     /**

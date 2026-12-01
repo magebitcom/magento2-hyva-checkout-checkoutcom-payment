@@ -27,7 +27,7 @@ class ReconcilePaymentAttemptPluginTest extends TestCase
         $attempt = $store->add(['state' => AttemptStore::STATE_REVERSAL_PENDING, 'payment_id' => 'pay_1']);
 
         $reconciler = $this->createMock(AttemptReconciler::class);
-        $reconciler->expects($this->once())->method('reconcile')->with($attempt, false);
+        $reconciler->expects($this->once())->method('reconcile')->with($attempt, false, null, 'pay_1');
 
         $result = new \stdClass();
         $this->assertSame(
@@ -35,6 +35,21 @@ class ReconcilePaymentAttemptPluginTest extends TestCase
             $this->createPlugin($store, $reconciler, true)
                 ->afterExecute($this->createCallback(['type' => 'payment_voided', 'data' => ['id' => 'pay_1']]), $result)
         );
+    }
+
+    public function testMatchesAnAttemptWithALostResponseByTheAttemptKeyInTheMetadata(): void
+    {
+        $store = new InMemoryAttemptStore();
+        $attempt = $store->add(['state' => AttemptStore::STATE_REQUESTED, 'payment_id' => null]);
+
+        $reconciler = $this->createMock(AttemptReconciler::class);
+        // The webhook's payment id is only a candidate: the reconciler verifies it from the payment's details
+        $reconciler->expects($this->once())->method('reconcile')->with($attempt, false, null, 'pay_9');
+
+        $this->createPlugin($store, $reconciler, true)->afterExecute($this->createCallback([
+            'type' => 'payment_approved',
+            'data' => ['id' => 'pay_9', 'metadata' => ['magebit_attempt' => 'key-1']],
+        ]), null);
     }
 
     public function testIgnoresUnauthenticatedOrUnknownPayments(): void

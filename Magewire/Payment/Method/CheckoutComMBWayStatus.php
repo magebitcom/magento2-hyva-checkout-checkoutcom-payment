@@ -36,15 +36,19 @@ use Throwable;
  * order and its payment attempt are always resolved from the checkout session on the server. The public
  * `isPolling` and `outcome` properties only drive the template; `checkOrderStatus()` is the `wire:poll` target.
  *
- * The outcome comes from the Checkout.com webhooks stored for the order, matched to the attempt's payment id
- * and ordered by event time; when they conflict (e.g. an approval followed by a void), when the order is gone
- * without a decisive event, or when the wait is over, the gateway is asked for the payment's status.
+ * The Checkout.com webhooks stored for the order (matched to the attempt's payment id) are only a trigger: they
+ * may be stored before the gateway processed them, and an event such as payment_capture_declined leaves the
+ * authorization in place. Whenever an event of the payment arrives, the order is gone or the wait is over, the
+ * attempt is reconciled (AttemptReconciler), which decides from the authenticated payment details alone:
  *
- * - Paid: success page.
- * - Confirmed unpaid: the attempt is released and only then is the cart given back (unless the shopper started
- *   another cart meanwhile).
- * - Still unknown after MAX_WAIT_SECONDS: polling stops and the shopper is told the confirmation will come by
+ * - Paid: the attempt is completed; success page.
+ * - Terminal unpaid outcome (Declined, Expired, Canceled, Voided, nothing captured): one idempotent cleanup claims
+ *   the attempt, cancels or deletes the order and verifies it, and only then gives the cart back and releases the
+ *   hold. This page reports the cart as restored only when its own request did that cleanup; when the webhook path
+ *   did it, the shopper is sent to the cart.
+ * - Still pending after MAX_WAIT_SECONDS: polling stops and the shopper is told the confirmation will come by
  *   email; the attempt keeps the cart on hold and the cart is not given back.
+ * - Held for a manual reconciliation (e.g. the order could not be cancelled): polling stops with an error.
  */
 class CheckoutComMBWayStatus extends Component
 {
@@ -113,9 +117,7 @@ class CheckoutComMBWayStatus extends Component
      * @param ResourceConnection $resourceConnection
      * @param UrlInterface $urlBuilder
      * @param MbWayOrderResolver $orderResolver
-     * @param AttemptQuoteRestorer $quoteRestorer
      * @param PaymentAttempt $paymentAttempt
-     * @param AttemptStore $attemptStore
      * @param AttemptReconciler $reconciler
      * @param GatewayPayments $gatewayPayments
      */
@@ -127,9 +129,7 @@ class CheckoutComMBWayStatus extends Component
         private readonly ResourceConnection $resourceConnection,
         private readonly UrlInterface $urlBuilder,
         private readonly MbWayOrderResolver $orderResolver,
-        private readonly AttemptQuoteRestorer $quoteRestorer,
         private readonly PaymentAttempt $paymentAttempt,
-        private readonly AttemptStore $attemptStore,
         private readonly AttemptReconciler $reconciler,
         private readonly GatewayPayments $gatewayPayments,
     ) {
@@ -168,12 +168,22 @@ class CheckoutComMBWayStatus extends Component
             $status = $this->getPaymentStatus($attempt, $order);
 
             if ($status['state'] === self::OUTCOME_SUCCESS) {
-                $this->concludeSuccess($attempt, $status['confirmed']);
+                $this->concludeSuccess($attempt);
                 return;
             }
 
             if ($status['state'] === self::OUTCOME_DECLINED) {
-                $this->concludeDeclined($attempt, $order, $status['summary']);
+                $this->concludeDeclined($attempt, $status['summary'], $status['restore']);
+                return;
+            }
+
+            if ($status['state'] === self::OUTCOME_ERROR) {
+                // Held for a manual reconciliation: the shopper is asked to contact the store
+                $this->logger->warning('Checkout.com MB WAY: the payment needs a manual reconciliation', [
+                    'order_increment' => $attempt['increment_id'],
+                    'payment_id' => $attempt['payment_id'],
+                ]);
+                $this->stopPolling(self::OUTCOME_ERROR);
                 return;
             }
 
@@ -201,19 +211,16 @@ class CheckoutComMBWayStatus extends Component
      * Conclude a paid MB WAY payment
      *
      * An outcome that only an admin-configured "additional success state" event reports is not a confirmed
-     * payment: the attempt then stays pending, and the webhook path settles it.
+     * payment: the attempt then stays pending, and the webhook path or the cron settles it.
      *
      * @param array $attempt
-     * @param bool $confirmed whether the payment is confirmed paid
      * @return void
      */
-    private function concludeSuccess(array $attempt, bool $confirmed): void
+    private function concludeSuccess(array $attempt): void
     {
         $this->stopPolling(self::OUTCOME_SUCCESS);
 
-        if ($confirmed) {
-            $this->releaseAttempt($attempt, AttemptStore::STATE_COMPLETED);
-        } elseif (!empty($attempt['attempt_id'])) {
+        if (!empty($attempt['attempt_id'])) {
             $this->paymentAttempt->forget((int)$attempt['attempt_id']);
         }
 
@@ -221,27 +228,19 @@ class CheckoutComMBWayStatus extends Component
     }
 
     /**
-     * Conclude an MB WAY payment confirmed not taken: release the attempt, then give the cart back
+     * Conclude an MB WAY payment confirmed not taken, whose attempt is released
      *
      * @param array $attempt
-     * @param OrderInterface|null $order
      * @param string|null $summary gateway response summary of the failure
+     * @param string|null $restoreResult AttemptQuoteRestorer result when this request restored the cart, else null
      * @return void
      */
-    private function concludeDeclined(array $attempt, ?OrderInterface $order, ?string $summary): void
+    private function concludeDeclined(array $attempt, ?string $summary, ?string $restoreResult): void
     {
         $this->stopPolling(self::OUTCOME_DECLINED);
-        $this->releaseAttempt($attempt, AttemptStore::STATE_FAILED);
 
-        $restoreResult = AttemptQuoteRestorer::NOT_FOUND;
-
-        try {
-            $restoreResult = $this->quoteRestorer->restore((int)$attempt['quote_id'], $order);
-        } catch (Throwable $e) {
-            $this->logger->error('Checkout.com MB WAY: the cart could not be restored', [
-                'quote_id' => $attempt['quote_id'],
-                'error' => $e->getMessage(),
-            ]);
+        if (!empty($attempt['attempt_id'])) {
+            $this->paymentAttempt->forget((int)$attempt['attempt_id']);
         }
 
         $this->messageManager->addErrorMessage($this->getFailureMessage(self::OUTCOME_DECLINED, $summary));
@@ -258,23 +257,6 @@ class CheckoutComMBWayStatus extends Component
             true
         );
         $this->redirect($this->urlBuilder->getUrl($restored ? 'hyva_checkout/index' : 'checkout/cart'));
-    }
-
-    /**
-     * Release the polled attempt and forget it in the session, only if it is still the session's attempt
-     *
-     * @param array $attempt
-     * @param string $state
-     * @return void
-     */
-    private function releaseAttempt(array $attempt, string $state): void
-    {
-        if (empty($attempt['attempt_id'])) {
-            return;
-        }
-
-        $this->attemptStore->transition((int)$attempt['attempt_id'], [AttemptStore::STATE_PLACED], $state);
-        $this->paymentAttempt->forget((int)$attempt['attempt_id']);
     }
 
     /**
@@ -311,61 +293,97 @@ class CheckoutComMBWayStatus extends Component
      *
      * @param array $attempt
      * @param OrderInterface|null $order
-     * @return array{state: string, summary: string|null, confirmed: bool} state is OUTCOME_SUCCESS,
-     *         OUTCOME_DECLINED or PENDING; confirmed is false for a success only an additional success state reports
+     * @return array{state: string, summary: string|null, confirmed: bool, restore: string|null} state is
+     *         OUTCOME_SUCCESS, OUTCOME_DECLINED, OUTCOME_ERROR or PENDING; confirmed is false for a success only an
+     *         additional success state reports; restore is the cart restore result of this request's own cleanup
      * @throws Exception
      */
     private function getPaymentStatus(array $attempt, ?OrderInterface $order): array
     {
-        // Already settled, e.g. by a webhook through the reconciler
-        if ($attempt['state'] ?? null) {
-            if ($attempt['state'] === AttemptStore::STATE_COMPLETED) {
-                return ['state' => self::OUTCOME_SUCCESS, 'summary' => null, 'confirmed' => true];
-            }
+        $pending = ['state' => self::PENDING, 'summary' => null, 'confirmed' => false, 'restore' => null];
 
-            if ($attempt['state'] === AttemptStore::STATE_FAILED) {
-                return ['state' => self::OUTCOME_DECLINED, 'summary' => null, 'confirmed' => true];
-            }
+        // Already settled, e.g. by a webhook through the reconciler (which then also did the cleanup)
+        $settled = $this->getSettledOutcome($attempt);
+
+        if ($settled !== null) {
+            return ['state' => $settled, 'summary' => null, 'confirmed' => true, 'restore' => null];
         }
 
-        $status = $this->getStatusFromEvents(
+        $events = $this->getStatusFromEvents(
             $this->getWebhooksForPayment((int)$attempt['order_id'], (string)$attempt['payment_id'])
         );
 
-        if ($status['conflict']
-            || ($status['state'] === self::PENDING && ($order === null || $this->hasTimedOut($attempt, $order)))
-        ) {
-            return ['state' => $this->lookUpOutcome($attempt), 'summary' => $status['summary'], 'confirmed' => true];
+        // Events only trigger a lookup: nothing has happened yet while there is none, the order exists and the
+        // wait is not over
+        if (!$events['triggered'] && $order !== null && !$this->hasTimedOut($attempt, $order)) {
+            return $pending;
         }
 
-        return $status;
+        if (empty($attempt['attempt_id'])) {
+            return ['restore' => null] + $this->lookUpWithoutAttempt($attempt, $events);
+        }
+
+        $attempt = $this->reconciler->reconcile($attempt);
+        $settled = $this->getSettledOutcome($attempt);
+
+        if ($settled !== null) {
+            return [
+                'state' => $settled,
+                'summary' => $settled === self::OUTCOME_DECLINED ? $events['summary'] : null,
+                'confirmed' => true,
+                'restore' => $attempt[AttemptReconciler::RESTORE_RESULT] ?? null,
+            ];
+        }
+
+        if (($attempt['state'] ?? null) === AttemptStore::STATE_PLACED
+            && $events['state'] === self::OUTCOME_SUCCESS
+            && !$events['conflict']
+        ) {
+            // Only an additional success state so far: the configured early redirect, the attempt stays pending
+            return ['state' => self::OUTCOME_SUCCESS, 'summary' => null, 'confirmed' => false, 'restore' => null];
+        }
+
+        return $pending;
     }
 
     /**
-     * Ask the gateway for the payment's outcome
+     * Get the page outcome of an attempt that is no longer pending, or null while it is
      *
      * @param array $attempt
-     * @return string OUTCOME_SUCCESS, OUTCOME_DECLINED or PENDING
+     * @return string|null
      */
-    private function lookUpOutcome(array $attempt): string
+    private function getSettledOutcome(array $attempt): ?string
     {
-        if (!empty($attempt['attempt_id'])) {
-            $state = $this->reconciler->reconcile($attempt)['state'];
+        return match ($attempt['state'] ?? null) {
+            AttemptStore::STATE_COMPLETED => self::OUTCOME_SUCCESS,
+            AttemptStore::STATE_FAILED, AttemptStore::STATE_REVERSED => self::OUTCOME_DECLINED,
+            AttemptStore::STATE_UNRECONCILED,
+            AttemptStore::STATE_CLEANUP_FAILED,
+            AttemptStore::STATE_NEEDS_RECONCILIATION => self::OUTCOME_ERROR,
+            default => null,
+        };
+    }
 
-            return match ($state) {
-                AttemptStore::STATE_COMPLETED => self::OUTCOME_SUCCESS,
-                AttemptStore::STATE_FAILED => self::OUTCOME_DECLINED,
-                default => self::PENDING,
-            };
-        }
-
+    /**
+     * Ask the gateway for the outcome of an order placed before attempts were recorded
+     *
+     * Without an attempt nothing can be claimed: a failure never restores the cart here.
+     *
+     * @param array $attempt
+     * @param array $events
+     * @return array{state: string, summary: string|null, confirmed: bool}
+     */
+    private function lookUpWithoutAttempt(array $attempt, array $events): array
+    {
         $details = $this->gatewayPayments->getDetails((string)$attempt['payment_id']);
 
-        return match ($details === null ? null : GatewayPayments::classify((string)$details['status'])) {
+        $state = match ($details === null ? null : GatewayPayments::classifyDetails($details)) {
             GatewayPayments::OUTCOME_PAID => self::OUTCOME_SUCCESS,
             GatewayPayments::OUTCOME_UNPAID => self::OUTCOME_DECLINED,
             default => self::PENDING,
         };
+
+        return ['state' => $state, 'summary' => $events['summary'], 'confirmed' => $state !== self::PENDING];
     }
 
     /**
@@ -471,12 +489,12 @@ class CheckoutComMBWayStatus extends Component
      * Determine the outcome the events report
      *
      * @param array[] $events in event time order
-     * @return array{state: string, summary: string|null, conflict: bool, confirmed: bool}
+     * @return array{state: string, summary: string|null, conflict: bool, triggered: bool} triggered is true when
+     *         an event of the payment reported a success or a failure, so the gateway is to be asked
      */
     private function getStatusFromEvents(array $events): array
     {
         $hasSuccess = false;
-        $isPaid = false;
         $hasFailure = false;
         $summary = null;
 
@@ -487,24 +505,22 @@ class CheckoutComMBWayStatus extends Component
             $responseCode = $eventData['response_code'] ?? $eventData['data']['response_code'] ?? null;
             $responseSummary = $eventData['response_summary'] ?? $eventData['data']['response_summary'] ?? null;
 
-            // Definitive failure: a decline code, or an event after which the payment can no longer succeed
+            // A decline code, or an event after which the payment may no longer succeed
             if ((int)$responseCode >= 20000 || in_array($eventType, self::TERMINAL_EVENT_TYPES, true)) {
                 $hasFailure = true;
                 $summary = is_scalar($responseSummary) ? (string)$responseSummary : $summary;
                 continue;
             }
 
-            // Definitive success (response code 10000) or an admin-configured additional success event
-            if ((int)$responseCode === self::SUCCESS_CODE) {
-                $hasSuccess = $isPaid = true;
-            } elseif ($this->isEventInAdditionalSuccessStates($eventType)) {
+            // A success (response code 10000) or an admin-configured additional success event
+            if ((int)$responseCode === self::SUCCESS_CODE || $this->isEventInAdditionalSuccessStates($eventType)) {
                 $hasSuccess = true;
             }
         }
 
         if ($hasSuccess && $hasFailure) {
             // e.g. approved, then voided: only the gateway knows which one stands
-            return ['state' => self::PENDING, 'summary' => $summary, 'conflict' => true, 'confirmed' => false];
+            return ['state' => self::PENDING, 'summary' => $summary, 'conflict' => true, 'triggered' => true];
         }
 
         $state = $hasSuccess ? self::OUTCOME_SUCCESS : ($hasFailure ? self::OUTCOME_DECLINED : self::PENDING);
@@ -513,7 +529,7 @@ class CheckoutComMBWayStatus extends Component
             'state' => $state,
             'summary' => $hasFailure ? $summary : null,
             'conflict' => false,
-            'confirmed' => $isPaid || $hasFailure,
+            'triggered' => $hasSuccess || $hasFailure,
         ];
     }
 
