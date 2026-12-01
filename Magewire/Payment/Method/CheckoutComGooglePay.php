@@ -37,16 +37,6 @@ class CheckoutComGooglePay extends Component
     public float $amount = 0.0;
 
     /**
-     * Outcome of the last placeOrder() call: 'success' or 'failure'
-     *
-     * Lets the wallet script complete the payment sheet on Magewire versions that do not return method results.
-     * Written by the server on every placeOrder() call; it only ever informs the script, never the server.
-     *
-     * @var string
-     */
-    public string $placeOrderOutcome = '';
-
-    /**
      * Google Pay session storage constants
      */
     public const PAYMENT_TOKEN = 'checkout_com_google_pay_token';
@@ -111,14 +101,13 @@ class CheckoutComGooglePay extends Component
      * Only places the order when the quote is paid with this wallet and a wallet token was set in this session;
      * the token is single use and is removed after the attempt.
      *
-     * Returns the outcome to the wallet script, which completes the payment sheet with success only when the
-     * order was placed. A failure is also shown to the shopper as an error message.
+     * Returns the outcome to the wallet script: success only when the order was placed. A failure is shown to
+     * the shopper as an error message.
      *
      * @return array{success: bool}
      */
     public function placeOrder(): array
     {
-        $this->placeOrderOutcome = 'failure';
         $quote = $this->checkoutSession->getQuote();
 
         if ($quote->getPayment()->getMethod() !== self::METHOD_CODE
@@ -141,8 +130,6 @@ class CheckoutComGooglePay extends Component
             /** @noinspection PhpUndefinedMethodInspection */
             $this->checkoutSession->unsetData(self::PAYMENT_TOKEN);
         }
-
-        $this->placeOrderOutcome = 'success';
 
         // Magewire redirects the browser to the URL as given: turn a route path into an absolute URL
         $redirectUrl = $this->placeOrderService->getRedirectUrl($quote, $orderId);
