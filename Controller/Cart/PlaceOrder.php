@@ -23,6 +23,13 @@ use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApplePay;
 class PlaceOrder implements HttpPostActionInterface
 {
     /**
+     * Payment methods this express endpoint places orders for
+     */
+    private const ALLOWED_METHODS = [
+        'checkoutcom_apple_pay',
+    ];
+
+    /**
      * @param RequestInterface $request
      * @param JsonFactory $jsonFactory
      * @param CheckoutSession $checkoutSession
@@ -60,20 +67,35 @@ class PlaceOrder implements HttpPostActionInterface
                 throw new LocalizedException(__('Missing required payment parameters.'));
             }
 
+            // Only the express wallet methods may be placed through this endpoint
+            if (!is_string($methodId) || !in_array($methodId, self::ALLOWED_METHODS, true)) {
+                throw new LocalizedException(__('The selected payment method is not available.'));
+            }
+
             // Parse the card token if it's a JSON string
             $tokenData = is_string($cardToken) ? $this->jsonSerializer->unserialize($cardToken) : $cardToken;
-            // Set the payment method on the quote
+            if (!is_array($tokenData) || empty($tokenData)) {
+                throw new LocalizedException(__('Missing required payment parameters.'));
+            }
+
+            // Set the payment method on the quote; importData() rejects a method that is not available for it
             $quote = $this->checkoutSession->getQuote();
-            $quote->getPayment()->setMethod($methodId);
+            $quote->getPayment()->importData(['method' => $methodId]);
 
             // Store the payment token in the session (same as checkout flow)
             /** @noinspection PhpUndefinedMethodInspection */
             $this->checkoutSession->setData(CheckoutComApplePay::PAYMENT_TOKEN, $tokenData);
             /** @noinspection PhpUndefinedMethodInspection */
-            $this->checkoutSession->setData(CheckoutComApplePay::PAYMENT_SOURCE, $source);
+            $this->checkoutSession->setData(CheckoutComApplePay::PAYMENT_SOURCE, $methodId);
 
             // Place the order using the same service as checkout
-            $orderId = $this->placeOrderService->placeOrder($quote);
+            try {
+                $orderId = $this->placeOrderService->placeOrder($quote);
+            } finally {
+                // A wallet token is single use: never leave it for a later request
+                /** @noinspection PhpUndefinedMethodInspection */
+                $this->checkoutSession->unsetData(CheckoutComApplePay::PAYMENT_TOKEN);
+            }
 
             $errorMessage = $this->placeOrderService->getErrorMessage();
             $success = !$errorMessage;
