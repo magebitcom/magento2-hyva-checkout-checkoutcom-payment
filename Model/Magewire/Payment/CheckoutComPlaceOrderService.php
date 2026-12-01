@@ -12,6 +12,7 @@ namespace Magebit\CheckoutComPayment\Model\Magewire\Payment;
 use CheckoutCom\Magento2\Gateway\Config\Config;
 use CheckoutCom\Magento2\Helper\Logger;
 use Psr\Log\LoggerInterface;
+use Throwable;
 use CheckoutCom\Magento2\Helper\Utilities;
 use CheckoutCom\Magento2\Model\Service\ApiHandlerService;
 use CheckoutCom\Magento2\Model\Service\MethodHandlerService;
@@ -106,16 +107,18 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      *
      * @param Quote $quote
      * @return int
+     * @throws LocalizedException when a failed payment could not be cleaned up
      */
     public function placeOrder(Quote $quote): int
     {
-        try {
-            $url = '';
-            $message = '';
-            $debugMessage = '';
-            $success = false;
-            $log = true;
+        $url = '';
+        $message = '';
+        $debugMessage = '';
+        $success = false;
+        $log = true;
+        $order = null;
 
+        try {
             $method = $quote->getPayment()->getMethod();
 
             $data = match ($method) {
@@ -139,12 +142,14 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                     'source' => $this->session->getData(CheckoutComApplePay::PAYMENT_SOURCE)
                 ],
                 'checkoutcom_apm' => $this->getApmData(),
-                default => []
+                default => null
             };
 
-            $data['methodId'] = $method;
+            if ($data !== null) {
+                $data['methodId'] = $method;
+            }
 
-            if (isset($data['methodId']) && !$this->isEmptyCardToken($data)) {
+            if ($data !== null && !$this->isEmptyCardToken($data)) {
                 // Reserved an order
                 /** @var string $reservedOrderId */
                 $reservedOrderId = $this->config->isPaymentWithPaymentFirst() ? $this->quoteHandler->getReference($quote) : null;
@@ -250,21 +255,38 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                     // Payment failed
                     $message = __('The order could not be processed.');
                 }
+            } elseif ($data === null) {
+                // Not a Checkout.com method this service can pay with, or no valid alternative payment selected
+                $message = __('The selected payment method is not available.');
             } else {
                 // No token found
                 $message = __('Please enter valid card details.');
             }
-        } catch (Exception $e) {
-            $this->session->restoreQuote();
-            if ($this->config->isPaymentWithOrderFirst()) {
-                    $this->orderStatusHandler->handleFailedPayment($order);
-                }
+        } catch (Throwable $e) {
             $message = __('The transaction could not be processed. It is highly likely that the used card has issues, or that the given shipping or billing details contain problematic data.');
             if (isset($e->error_details)) {
                 $this->logger->write("Checkout.com API error: " . json_encode($e->error_details ?? []));
             }
             $success = false;
             $this->logger->write($e->getMessage());
+
+            try {
+                $this->session->restoreQuote();
+                if ($this->config->isPaymentWithOrderFirst() && $this->orderHandler->isOrder($order)) {
+                    $this->orderStatusHandler->handleFailedPayment($order);
+                }
+            } catch (Throwable $cleanupException) {
+                $this->psrLogger->critical('Checkout.com: failed payment could not be cleaned up', [
+                    'order_increment' => $order?->getIncrementId(),
+                    'payment_error' => $e->getMessage(),
+                    'cleanup_error' => $cleanupException->getMessage(),
+                ]);
+
+                throw new LocalizedException(
+                    __('The transaction could not be processed.'),
+                    $cleanupException instanceof Exception ? $cleanupException : null
+                );
+            }
         } finally {
             if ($log) {
                 $this->logger->write($message);
@@ -274,25 +296,23 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
                 if ($url) {
                     $this->setUrlRedirect($url);
                 }
+            } else {
+                $this->errorMessage = $message ? (string)$message: 'An error has occurred, please select another payment method';
+                $this->messageManager->addErrorMessage(__($this->errorMessage));
 
-                return 1;
+                if ($debugMessage) {
+                    $this->logger->write($debugMessage);
+                }
+
+                $this->setUrlRedirect('hyva_checkout/index');
             }
-
-            $this->errorMessage = $message ? (string)$message: 'An error has occurred, please select another payment method';
-            $this->messageManager->addErrorMessage(__($this->errorMessage));
-
-            if ($debugMessage) {
-                $this->logger->write($debugMessage);
-            }
-
-            $this->setUrlRedirect('hyva_checkout/index');
-
-            return 1;
         }
+
+        return 1;
     }
 
     /**
-     * Check if the card token is empty and the payment method is card
+     * Check if the token is empty and the payment method is card or a wallet
      *
      * @param array $paymentData
      *
@@ -300,7 +320,11 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      */
     public function isEmptyCardToken(array $paymentData): bool
     {
-        if ($paymentData['methodId'] === 'checkoutcom_card_payment') {
+        if (in_array(
+            $paymentData['methodId'],
+            ['checkoutcom_card_payment', 'checkoutcom_google_pay', 'checkoutcom_apple_pay'],
+            true
+        )) {
             if (empty($paymentData['cardToken'])) {
                 return true;
             }
