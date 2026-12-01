@@ -20,6 +20,7 @@ use Magento\Framework\Message\ManagerInterface;
 use Magento\Framework\Phrase;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
 use Magento\Framework\Stdlib\DateTime\DateTime;
+use Magento\Framework\Encryption\EncryptorInterface;
 use Magento\Framework\UrlInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 use Magewirephp\Magewire\Component;
@@ -113,16 +114,16 @@ class CheckoutComMBWayStatus extends Component
     public string $outcome = '';
 
     /**
-     * Entity id of the order this page was opened for, set on mount
+     * The order this page was opened for, as "<entity id>:<signature>", set on mount
      *
-     * Every poll resolves the session's latest order; if that is no longer this order (the shopper placed a
-     * newer one in another tab), this page stops instead of acting on, or consuming the success session of,
-     * the newer order. Browser-writable, but only ever compared with the order resolved on the server, so
-     * changing it can at most stop polling.
+     * Every poll resolves the session's latest order; if that is not this order (the shopper placed a newer
+     * one in another tab), the page stops instead of acting on, or consuming the success session of, the newer
+     * order. The value is browser-writable, so it is signed with the store's crypt key: a missing, reset or
+     * altered value also stops polling.
      *
-     * @var int
+     * @var string
      */
-    public int $orderId = 0;
+    public string $orderBinding = '';
 
     /**
      * @param JsonSerializer $jsonSerializer
@@ -134,6 +135,7 @@ class CheckoutComMBWayStatus extends Component
      * @param MbWayOrderResolver $orderResolver
      * @param AttemptQuoteRestorer $quoteRestorer
      * @param DateTime $dateTime
+     * @param EncryptorInterface $encryptor
      */
     public function __construct(
         private readonly JsonSerializer $jsonSerializer,
@@ -145,6 +147,7 @@ class CheckoutComMBWayStatus extends Component
         private readonly MbWayOrderResolver $orderResolver,
         private readonly AttemptQuoteRestorer $quoteRestorer,
         private readonly DateTime $dateTime,
+        private readonly EncryptorInterface $encryptor,
     ) {
     }
 
@@ -156,7 +159,8 @@ class CheckoutComMBWayStatus extends Component
     public function mount(): void
     {
         try {
-            $this->orderId = (int)$this->orderResolver->resolve()?->getEntityId();
+            $orderId = (int)$this->orderResolver->resolve()?->getEntityId();
+            $this->orderBinding = $orderId > 0 ? $orderId . ':' . $this->signOrderId($orderId) : '';
         } catch (Throwable $e) {
             $this->logger->error('Checkout.com MB WAY: could not resolve the order on mount', [
                 'error' => $e->getMessage(),
@@ -185,10 +189,9 @@ class CheckoutComMBWayStatus extends Component
                 return;
             }
 
-            if ($this->orderId <= 0) {
-                $this->orderId = (int)$order->getEntityId();
-            } elseif ((int)$order->getEntityId() !== $this->orderId) {
-                // The session now points at a newer order: leave it to its own page
+            if ($this->getBoundOrderId() !== (int)$order->getEntityId()) {
+                // Not bound on mount, binding altered, or the session now points at a newer order: leave the
+                // order to its own page
                 $this->stopPolling(self::OUTCOME_NOT_FOUND);
                 return;
             }
@@ -278,6 +281,34 @@ class CheckoutComMBWayStatus extends Component
         $this->redirect($this->urlBuilder->getUrl(
             $outcome === self::OUTCOME_DECLINED ? 'hyva_checkout/index' : 'checkout/cart'
         ));
+    }
+
+    /**
+     * Get the order id this page was bound to on mount, or 0 when the binding is missing or not authentic
+     *
+     * @return int
+     */
+    private function getBoundOrderId(): int
+    {
+        $parts = explode(':', $this->orderBinding, 2);
+        if (count($parts) !== 2 || !ctype_digit($parts[0])) {
+            return 0;
+        }
+
+        $orderId = (int)$parts[0];
+
+        return $orderId > 0 && hash_equals($this->signOrderId($orderId), $parts[1]) ? $orderId : 0;
+    }
+
+    /**
+     * Sign an order id for the binding
+     *
+     * @param int $orderId
+     * @return string
+     */
+    private function signOrderId(int $orderId): string
+    {
+        return $this->encryptor->hash('checkoutcom-mbway-status|' . $orderId);
     }
 
     /**

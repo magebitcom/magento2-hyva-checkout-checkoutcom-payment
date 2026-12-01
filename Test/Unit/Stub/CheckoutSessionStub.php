@@ -64,6 +64,13 @@ class CheckoutSessionStub extends Session
     public int $clearQuoteCalls = 0;
 
     /**
+     * When set, clearQuote() throws it, as the real session can while loading the quote or dispatching its event
+     *
+     * @var \Throwable|null
+     */
+    public ?\Throwable $clearQuoteFailure = null;
+
+    /**
      * @inheritDoc
      */
     public function getQuoteId()
@@ -85,6 +92,9 @@ class CheckoutSessionStub extends Session
     public function clearQuote()
     {
         $this->clearQuoteCalls++;
+        if ($this->clearQuoteFailure !== null) {
+            throw $this->clearQuoteFailure;
+        }
         $this->values['quote_id'] = null;
 
         return $this;

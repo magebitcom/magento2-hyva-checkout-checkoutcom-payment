@@ -111,8 +111,8 @@ class AttemptQuoteRestorer
     /**
      * Take the quote of a payment that was accepted without a completed order out of use
      *
-     * The quote is detached from the checkout session first, so the shopper starts with a new, empty cart, and
-     * is then marked inactive directly in the database. The flag is always written: Magento may already have
+     * The quote is marked inactive directly in the database and then detached from the checkout session, so the
+     * shopper starts with a new, empty cart. The flag is always written: Magento may already have
      * set it inactive on the object in memory and failed to save it, and in that case a signed-in shopper would
      * otherwise get the still-active quote back on the next request and could pay for it a second time.
      * The given quote object is also marked inactive, so a later save of it keeps it inactive.
@@ -124,20 +124,20 @@ class AttemptQuoteRestorer
     public function release(CartInterface $quote): void
     {
         $quoteId = (int)$quote->getId();
-
-        if ($quoteId > 0 && (int)$this->checkoutSession->getQuoteId() === $quoteId) {
-            $this->checkoutSession->clearQuote();
-        }
-
         $quote->setIsActive(false);
 
+        // Write the flag first: detaching the session loads the quote and dispatches an event, either of which
+        // can fail, and the paid cart must be inactive even then
         if ($quoteId > 0) {
-            $connection = $this->resourceConnection->getConnection();
-            $connection->update(
+            $this->resourceConnection->getConnection()->update(
                 $this->resourceConnection->getTableName('quote'),
                 ['is_active' => 0],
                 ['entity_id = ?' => $quoteId]
             );
+        }
+
+        if ($quoteId > 0 && (int)$this->checkoutSession->getQuoteId() === $quoteId) {
+            $this->checkoutSession->clearQuote();
         }
     }
 }

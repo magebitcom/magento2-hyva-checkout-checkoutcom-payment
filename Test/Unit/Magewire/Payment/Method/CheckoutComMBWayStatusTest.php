@@ -16,6 +16,7 @@ use Magebit\CheckoutComPayment\ViewModel\MbWay;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\DB\Select;
+use Magento\Framework\Encryption\EncryptorInterface;
 use Magento\Framework\Message\ManagerInterface;
 use Magento\Framework\Serialize\Serializer\Json;
 use Magento\Framework\Stdlib\DateTime\DateTime;
@@ -215,10 +216,25 @@ class CheckoutComMBWayStatusTest extends TestCase
         $component = $this->createComponent();
         $component->mount();
 
-        $this->assertSame(self::ORDER_ID, $component->orderId);
+        $this->assertSame($this->bindingFor(self::ORDER_ID), $component->orderBinding);
     }
 
     public function testAnOldTabStopsWhenTheSessionNowHoldsANewerOrder(): void
+    {
+        $this->assertStopsWithBinding($this->bindingFor(self::ORDER_ID - 1));
+    }
+
+    public function testATamperedBindingStopsPolling(): void
+    {
+        $this->assertStopsWithBinding(self::ORDER_ID . ':forged');
+    }
+
+    public function testAResetBindingStopsPolling(): void
+    {
+        $this->assertStopsWithBinding('');
+    }
+
+    private function assertStopsWithBinding(string $binding): void
     {
         $this->resolver->method('resolve')->willReturn($this->createOrder());
         $this->webhooks = [$this->webhook('payment_approved', ['response_code' => '10000'])];
@@ -226,7 +242,7 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->messages->expects($this->never())->method('addErrorMessage');
 
         $component = $this->createComponent();
-        $component->orderId = self::ORDER_ID - 1;
+        $component->orderBinding = $binding;
         $component->checkOrderStatus();
 
         $this->assertFalse($component->isPolling);
@@ -248,9 +264,23 @@ class CheckoutComMBWayStatusTest extends TestCase
     private function poll(): CheckoutComMBWayStatus
     {
         $component = $this->createComponent();
+        $component->mount();
         $component->checkOrderStatus();
 
         return $component;
+    }
+
+    private function createEncryptor(): EncryptorInterface
+    {
+        $encryptor = $this->createMock(EncryptorInterface::class);
+        $encryptor->method('hash')->willReturnCallback(fn (string $data) => 'sig-' . md5($data));
+
+        return $encryptor;
+    }
+
+    private function bindingFor(int $orderId): string
+    {
+        return $orderId . ':sig-' . md5('checkoutcom-mbway-status|' . $orderId);
     }
 
     private function createComponent(): CheckoutComMBWayStatus
@@ -281,7 +311,8 @@ class CheckoutComMBWayStatusTest extends TestCase
             $url,
             $this->resolver,
             $this->restorer,
-            $this->createClock()
+            $this->createClock(),
+            $this->createEncryptor()
         ) extends CheckoutComMBWayStatus {
             public array $redirects = [];
 

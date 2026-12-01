@@ -179,7 +179,7 @@ class AttemptQuoteRestorerTest extends TestCase
         $this->assertSame(9, $session->values['quote_id']);
     }
 
-    public function testReleasePassesADatabaseFailureOnAfterDetachingTheCart(): void
+    public function testReleasePassesADatabaseFailureOnWithoutTouchingTheSession(): void
     {
         $connection = $this->createMock(AdapterInterface::class);
         $connection->method('update')->willThrowException(new \RuntimeException('db down'));
@@ -202,7 +202,22 @@ class AttemptQuoteRestorerTest extends TestCase
             $this->assertSame('db down', $e->getMessage());
         }
 
-        $this->assertSame(1, $session->clearQuoteCalls);
+        $this->assertSame(0, $session->clearQuoteCalls);
+    }
+
+    public function testReleaseWritesTheFlagBeforeASessionFailure(): void
+    {
+        $session = new CheckoutSessionStub(['quote_id' => 7]);
+        $session->clearQuoteFailure = new \RuntimeException('event observer failed');
+        $restorer = new AttemptQuoteRestorer(
+            $this->createMock(CartRepositoryInterface::class),
+            $session,
+            $this->createMock(ManagerInterface::class),
+            $this->expectDeactivation(7)
+        );
+
+        $this->expectException(\RuntimeException::class);
+        $restorer->release($this->createQuote(7, true));
     }
 
     private function expectDeactivation(int $quoteId): ResourceConnection
