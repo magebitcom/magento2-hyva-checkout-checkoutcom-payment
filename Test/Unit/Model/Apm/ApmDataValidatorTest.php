@@ -45,6 +45,8 @@ class ApmDataValidatorTest extends TestCase
             'plus sign' => [['country_code' => '+351', 'number' => '912345678'], false, $format],
             'country code too long' => [['country_code' => '3511', 'number' => '912345678'], false, $format],
             'number too long' => [['country_code' => '351', 'number' => '1234567890123456'], false, $format],
+            'trailing newline in number' => [['country_code' => '351', 'number' => "912345678\n"], false, $format],
+            'trailing newline in country code' => [['country_code' => "351\n", 'number' => '912345678'], false, $format],
             'not Portuguese, check on' => [['country_code' => '351', 'number' => '812345678'], true, $portuguese],
             'not Portuguese, check off' => [['country_code' => '351', 'number' => '812345678'], false, null],
         ];

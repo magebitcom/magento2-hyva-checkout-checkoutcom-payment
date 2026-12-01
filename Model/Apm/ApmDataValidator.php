@@ -25,8 +25,8 @@ class ApmDataValidator
      */
     public const REQUIRED_FIELDS = [
         'mbway' => [
-            'country_code' => '/^\d{1,3}$/',
-            'number' => '/^\d{1,15}$/',
+            'country_code' => '/\A\d{1,3}\z/',
+            'number' => '/\A\d{1,15}\z/',
         ],
     ];
 
