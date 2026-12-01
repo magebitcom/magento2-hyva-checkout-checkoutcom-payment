@@ -18,28 +18,13 @@ use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
- * Asks the gateway to give back a payment it accepted for an order that could then not be completed
+ * Gives back a payment the gateway accepted for an order that could then not be completed
  *
  * Uses the Checkout.com API client the way checkoutcom/magento2 does in ApiHandlerService::voidOrder() and
- * refundOrder(): the authorisation is voided, and a payment that was already captured (or whose void is
- * refused) is refunded in full. Checkout.com answers both with HTTP 202: the request is accepted, not done. The
- * result therefore only says whether a reversal was requested, with its action id; it is confirmed later from
- * the payment's actions (webhook path or status lookup). Every request carries an idempotency key derived from
- * the attempt, so a repeated request cannot reverse twice. The API client is initialised with the credentials of
- * the attempt's own store, whatever store the current request (webhook, cron, console) runs in.
+ * refundOrder(): the authorisation is voided, and a payment that was already captured is refunded in full.
  */
 class PaymentReversal
 {
-    /**
-     * The gateway accepted the void or refund request; its outcome is not known yet
-     */
-    public const RESULT_REQUESTED = 'requested';
-
-    /**
-     * Neither a void nor a refund could be requested
-     */
-    public const RESULT_FAILED = 'failed';
-
     /**
      * Gateway payment status of a captured payment
      */
@@ -58,51 +43,35 @@ class PaymentReversal
     }
 
     /**
-     * Request a void of the payment, or a full refund when it was captured or the void is refused
+     * Void the payment, or refund it when it was captured
      *
      * @param string $paymentId gateway payment id
      * @param string $status payment status the gateway returned when it accepted the payment
      * @param string $reference payment reference (order number)
-     * @param string $idempotencyKey idempotency key of the attempt
-     * @param int|null $storeId the attempt's store; null for the current store
-     * @return array{result: string, type: string|null, action_id: string|null}
+     * @return bool whether the gateway accepted the void or refund
      */
-    public function reverse(
-        string $paymentId,
-        string $status,
-        string $reference,
-        string $idempotencyKey,
-        ?int $storeId = null
-    ): array {
-        $failed = ['result' => self::RESULT_FAILED, 'type' => null, 'action_id' => null];
-
+    public function reverse(string $paymentId, string $status, string $reference): bool
+    {
         if ($paymentId === '') {
-            return $failed;
+            return false;
         }
 
         try {
-            $api = $this->apiHandler->init(
-                $this->storeManager->getStore($storeId)->getCode(),
-                ScopeInterface::SCOPE_STORE
-            );
+            $api = $this->apiHandler->init($this->storeManager->getStore()->getCode(), ScopeInterface::SCOPE_STORE);
             $payments = $api->getCheckoutApi()->getPaymentsClient();
         } catch (Throwable $e) {
             $this->logFailure('init', $paymentId, $reference, $e);
-            return $failed;
+            return false;
         }
 
         if ($status !== self::STATUS_CAPTURED) {
             try {
                 $request = new VoidRequest();
                 $request->reference = $reference;
-                $response = $payments->voidPayment($paymentId, $request, $idempotencyKey . '-void');
+                $response = $payments->voidPayment($paymentId, $request);
 
                 if (is_array($response) && $api->isValidResponse($response)) {
-                    return [
-                        'result' => self::RESULT_REQUESTED,
-                        'type' => 'void',
-                        'action_id' => isset($response['action_id']) ? (string)$response['action_id'] : null,
-                    ];
+                    return true;
                 }
             } catch (Throwable $e) {
                 $this->logFailure('void', $paymentId, $reference, $e);
@@ -113,20 +82,14 @@ class PaymentReversal
         try {
             $request = new RefundRequest();
             $request->reference = $reference;
-            $response = $payments->refundPayment($paymentId, $request, $idempotencyKey . '-refund');
+            $response = $payments->refundPayment($paymentId, $request);
 
-            if (is_array($response) && $api->isValidResponse($response)) {
-                return [
-                    'result' => self::RESULT_REQUESTED,
-                    'type' => 'refund',
-                    'action_id' => isset($response['action_id']) ? (string)$response['action_id'] : null,
-                ];
-            }
+            return is_array($response) && $api->isValidResponse($response);
         } catch (Throwable $e) {
             $this->logFailure('refund', $paymentId, $reference, $e);
         }
 
-        return $failed;
+        return false;
     }
 
     /**

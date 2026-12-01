@@ -50,22 +50,6 @@ class CheckoutSessionStub extends Session
     /**
      * @inheritDoc
      */
-    public function getQuote()
-    {
-        return $this->values['quote'] ?? null;
-    }
-
-    /**
-     * @inheritDoc
-     */
-    public function getQuoteId()
-    {
-        return $this->values['quote_id'] ?? null;
-    }
-
-    /**
-     * @inheritDoc
-     */
     public function replaceQuote($quote)
     {
         $this->replacedQuote = $quote;

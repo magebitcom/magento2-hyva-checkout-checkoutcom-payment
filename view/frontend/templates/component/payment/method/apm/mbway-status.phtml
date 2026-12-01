@@ -9,7 +9,6 @@ declare(strict_types=1);
 
 use Hyva\Theme\Model\ViewModelRegistry;
 use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
-use Magebit\CheckoutComPayment\ViewModel\Utilities;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComMBWayStatus;
 use Magento\Framework\Escaper;
 use Magento\Framework\View\Element\Template;
@@ -21,7 +20,6 @@ use Magento\Framework\View\Element\Template;
 /** @var Config $config */
 
 $config = $viewModels->require(Config::class);
-$utilities = $viewModels->require(Utilities::class);
 $statusText = $config->getMBWayStatusText();
 $pollingInterval = $config->getMBWayPollingInterval();
 ?>
@@ -43,8 +41,8 @@ $pollingInterval = $config->getMBWayPollingInterval();
                     CheckoutComMBWayStatus::OUTCOME_SUCCESS => __('Your payment was confirmed. Redirecting...'),
                     CheckoutComMBWayStatus::OUTCOME_DECLINED => __('Your MB WAY payment was not completed.'),
                     CheckoutComMBWayStatus::OUTCOME_TIMEOUT => __(
-                        'We are still waiting for the confirmation of your MB WAY payment. You will receive an'
-                        . ' email once it is confirmed. Please do not pay for this order again.'
+                        'We did not receive a confirmation of your MB WAY payment in time. If you approved it in the'
+                        . ' MB WAY app, you will receive an order confirmation by email; otherwise please try again.'
                     ),
                     CheckoutComMBWayStatus::OUTCOME_NOT_FOUND => __(
                         'We could not find an MB WAY payment waiting for confirmation.'
@@ -58,22 +56,7 @@ $pollingInterval = $config->getMBWayPollingInterval();
                 <p class="text-2xl" role="status">
                     <?= $escaper->escapeHtml($outcomeMessage) ?>
                 </p>
-                <?php if ($magewire->outcome === CheckoutComMBWayStatus::OUTCOME_TIMEOUT
-                    || $magewire->outcome === CheckoutComMBWayStatus::OUTCOME_ERROR
-                    || !isset($outcomeMessages[$magewire->outcome])
-                ): ?>
-                    <div class="flex flex-wrap justify-center gap-4">
-                        <?php if ($utilities->isCustomerLoggedIn()): ?>
-                            <a class="btn btn-secondary"
-                               href="<?= $escaper->escapeUrl($block->getUrl('sales/order/history')) ?>">
-                                <?= $escaper->escapeHtml(__('View your orders')) ?>
-                            </a>
-                        <?php endif; ?>
-                        <a class="btn btn-primary" href="<?= $escaper->escapeUrl($block->getBaseUrl()) ?>">
-                            <?= $escaper->escapeHtml(__('Continue shopping')) ?>
-                        </a>
-                    </div>
-                <?php elseif ($magewire->outcome !== CheckoutComMBWayStatus::OUTCOME_SUCCESS): ?>
+                <?php if ($magewire->outcome !== CheckoutComMBWayStatus::OUTCOME_SUCCESS): ?>
                     <a class="btn btn-primary" href="<?= $escaper->escapeUrl($block->getUrl('checkout/cart')) ?>">
                         <?= $escaper->escapeHtml(__('Back to cart')) ?>
                     </a>

@@ -47,15 +47,6 @@ class CheckoutComApplePay extends Component
     public string $placeOrderOutcome = '';
 
     /**
-     * Absolute URL the wallet script navigates to once the payment sheet is completed, after a placed order
-     *
-     * Set by the server with the outcome; like placeOrderOutcome it only informs the script.
-     *
-     * @var string
-     */
-    public string $placeOrderRedirectUrl = '';
-
-    /**
      * Apple Pay session storage constants
      */
     public const PAYMENT_TOKEN = 'checkout_com_apple_pay_token';
@@ -121,16 +112,13 @@ class CheckoutComApplePay extends Component
      * the token is single use and is removed after the attempt.
      *
      * Returns the outcome to the wallet script, which completes the payment sheet with success only when the
-     * order was placed, and only then navigates to the returned URL. The component never redirects itself:
-     * Magewire applies a redirect effect before it resolves the method's promise, which could navigate away
-     * before the sheet is completed. A failure is also shown to the shopper as an error message.
+     * order was placed. A failure is also shown to the shopper as an error message.
      *
-     * @return array{success: bool, redirectUrl?: string, message?: string}
+     * @return array{success: bool}
      */
     public function placeOrder(): array
     {
         $this->placeOrderOutcome = 'failure';
-        $this->placeOrderRedirectUrl = '';
         $quote = $this->checkoutSession->getQuote();
 
         if ($quote->getPayment()->getMethod() !== self::METHOD_CODE
@@ -144,7 +132,7 @@ class CheckoutComApplePay extends Component
             $orderId = $this->placeOrderService->placeOrder($quote);
         } catch (LocalizedException $e) {
             $this->dispatchErrorMessage($e->getMessage());
-            return ['success' => false, 'message' => $e->getMessage()];
+            return ['success' => false];
         } catch (Throwable $e) {
             $this->logger->error('Checkout.com Apple Pay: place order failed', ['exception' => $e]);
             $this->dispatchErrorMessage(__('Something went wrong while processing your order. Please try again.'));
@@ -154,12 +142,12 @@ class CheckoutComApplePay extends Component
             $this->checkoutSession->unsetData(self::PAYMENT_TOKEN);
         }
 
-        // A route path becomes an absolute URL; an absolute URL (e.g. 3-D Secure) is returned as it is
-        $this->placeOrderRedirectUrl = $this->urlBuilder->getUrl(
-            $this->placeOrderService->getRedirectUrl($quote, $orderId)
-        );
         $this->placeOrderOutcome = 'success';
 
-        return ['success' => true, 'redirectUrl' => $this->placeOrderRedirectUrl];
+        // Magewire redirects the browser to the URL as given: turn a route path into an absolute URL
+        $redirectUrl = $this->placeOrderService->getRedirectUrl($quote, $orderId);
+        $this->redirect($this->urlBuilder->getUrl($redirectUrl));
+
+        return ['success' => true];
     }
 }

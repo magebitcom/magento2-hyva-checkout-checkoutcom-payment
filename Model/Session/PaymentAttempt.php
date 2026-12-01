@@ -9,64 +9,140 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Model\Session;
 
-use Magebit\CheckoutComPayment\Model\Attempt\AttemptStore;
 use Magento\Checkout\Model\Session as CheckoutSession;
+use Magento\Framework\Stdlib\DateTime\DateTime;
+use Magento\Quote\Model\Quote;
+use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Store\Model\StoreManagerInterface;
 
 /**
- * Points the checkout session at its latest Checkout.com payment attempt
+ * Server-side record of the checkout session's latest Checkout.com payment attempt
  *
- * The attempt itself (state, payment id, order, retry hold) is stored durably by AttemptStore; the session only
- * keeps the attempt id, so the MB WAY status page can find the attempt of this session's order even when that
- * order is gone. It is never sent to the browser.
+ * Written as soon as the gateway accepts a payment, so that a payment taken for an order that then fails can
+ * be reversed or reconciled, and so that the MB WAY status page can still conclude when the order is gone.
+ * It is stored in the checkout session only and never sent to the browser.
  */
 class PaymentAttempt
 {
     /**
-     * Checkout session key of the attempt id
+     * Checkout session key of the record
      */
-    public const SESSION_KEY = 'checkoutcom_payment_attempt_id';
+    public const SESSION_KEY = 'checkoutcom_payment_attempt';
 
     /**
-     * APM source of MB WAY payments
+     * The gateway accepted the payment; the order is not saved yet
      */
-    private const MBWAY_SOURCE = 'mbway';
+    public const STATE_ACCEPTED = 'accepted';
+
+    /**
+     * The order was saved with the accepted payment
+     */
+    public const STATE_PLACED = 'placed';
+
+    /**
+     * The order failed after acceptance and the payment was voided or refunded
+     */
+    public const STATE_REVERSED = 'reversed';
+
+    /**
+     * The order failed after acceptance and the payment could not be voided or refunded
+     */
+    public const STATE_UNRECONCILED = 'unreconciled';
 
     /**
      * @param CheckoutSession $checkoutSession
-     * @param AttemptStore $store
+     * @param DateTime $dateTime
      * @param StoreManagerInterface $storeManager
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
-        private readonly AttemptStore $store,
+        private readonly DateTime $dateTime,
         private readonly StoreManagerInterface $storeManager
     ) {
     }
 
     /**
-     * Make an attempt the session's current one
+     * Record a payment the gateway accepted
      *
-     * @param int $attemptId
+     * @param Quote $quote
+     * @param string $reference payment reference sent to the gateway (the order number)
+     * @param string $paymentId gateway payment id
+     * @param string $method payment method code
+     * @param string|null $source APM source, e.g. mbway
      * @return void
      */
-    public function remember(int $attemptId): void
-    {
-        $this->checkoutSession->setData(self::SESSION_KEY, $attemptId);
+    public function recordAccepted(
+        Quote $quote,
+        string $reference,
+        string $paymentId,
+        string $method,
+        ?string $source = null
+    ): void {
+        $this->write([
+            'state' => self::STATE_ACCEPTED,
+            'quote_id' => (int)$quote->getId(),
+            'store_id' => (int)$quote->getStoreId(),
+            'reference' => $reference,
+            'payment_id' => $paymentId,
+            'method' => $method,
+            'source' => $source,
+            'order_id' => null,
+            'increment_id' => null,
+            'started_at' => $this->now(),
+        ]);
     }
 
     /**
-     * Get the id of the session's current attempt
+     * Record the order saved with the accepted payment
      *
-     * @return int
+     * @param OrderInterface $order
+     * @return void
      */
-    public function getId(): int
+    public function recordPlaced(OrderInterface $order): void
     {
-        return (int)$this->checkoutSession->getData(self::SESSION_KEY);
+        $attempt = $this->get();
+
+        if ($attempt === null) {
+            return;
+        }
+
+        $attempt['state'] = self::STATE_PLACED;
+        $attempt['order_id'] = (int)$order->getEntityId();
+        $attempt['increment_id'] = (string)$order->getIncrementId();
+        $attempt['quote_id'] = (int)$order->getQuoteId() ?: $attempt['quote_id'];
+        $this->write($attempt);
     }
 
     /**
-     * Get the session's current attempt when it is the MB WAY attempt of the session's last order in this store
+     * Change the state of the current record
+     *
+     * @param string $state
+     * @return void
+     */
+    public function setState(string $state): void
+    {
+        $attempt = $this->get();
+
+        if ($attempt !== null) {
+            $attempt['state'] = $state;
+            $this->write($attempt);
+        }
+    }
+
+    /**
+     * Get the current record
+     *
+     * @return array|null
+     */
+    public function get(): ?array
+    {
+        $attempt = $this->checkoutSession->getData(self::SESSION_KEY);
+
+        return is_array($attempt) && isset($attempt['state'], $attempt['quote_id']) ? $attempt : null;
+    }
+
+    /**
+     * Get the record of the session's last order when it is an MB WAY order placed in the current store
      *
      * Still available after that order was deleted (e.g. by the gateway's failed-payment handling), so the
      * status page can conclude.
@@ -75,13 +151,12 @@ class PaymentAttempt
      */
     public function getMbWayAttempt(): ?array
     {
-        $attemptId = $this->getId();
-        $attempt = $attemptId > 0 ? $this->store->get($attemptId) : null;
+        $attempt = $this->get();
 
         if ($attempt === null
-            || ($attempt['source'] ?? null) !== self::MBWAY_SOURCE
+            || $attempt['state'] !== self::STATE_PLACED
+            || ($attempt['source'] ?? null) !== 'mbway'
             || empty($attempt['order_id'])
-            || empty($attempt['payment_id'])
             || (int)$attempt['order_id'] !== (int)$this->checkoutSession->getLastOrderId()
             || (int)$attempt['store_id'] !== (int)$this->storeManager->getStore()->getId()
         ) {
@@ -92,18 +167,49 @@ class PaymentAttempt
     }
 
     /**
-     * Forget the session's current attempt, only if it is the given one
+     * Get the current time as a UNIX timestamp
      *
-     * A newer attempt that replaced it in the meantime is left in place.
+     * @return int
+     */
+    public function now(): int
+    {
+        return (int)$this->dateTime->gmtTimestamp();
+    }
+
+    /**
+     * Whether a payment taken for this quote could not be reversed after its order failed
      *
-     * @param int $attemptId
+     * @param int $quoteId
+     * @return bool
+     */
+    public function hasUnreconciledPayment(int $quoteId): bool
+    {
+        $attempt = $this->get();
+
+        return $attempt !== null
+            && $attempt['state'] === self::STATE_UNRECONCILED
+            && (int)$attempt['quote_id'] === $quoteId;
+    }
+
+    /**
+     * Remove the record
+     *
      * @return void
      */
-    public function forget(int $attemptId): void
+    public function clear(): void
     {
-        if ($attemptId > 0 && $this->getId() === $attemptId) {
-            /** @noinspection PhpUndefinedMethodInspection */
-            $this->checkoutSession->unsetData(self::SESSION_KEY);
-        }
+        /** @noinspection PhpUndefinedMethodInspection */
+        $this->checkoutSession->unsetData(self::SESSION_KEY);
+    }
+
+    /**
+     * Store the record
+     *
+     * @param array $attempt
+     * @return void
+     */
+    private function write(array $attempt): void
+    {
+        $this->checkoutSession->setData(self::SESSION_KEY, $attempt);
     }
 }
