@@ -10,7 +10,6 @@ declare(strict_types=1);
 namespace Magebit\CheckoutComPayment\Controller\Onepage;
 
 use Magebit\CheckoutComPayment\Model\Order\MbWayOrderResolver;
-use Magebit\CheckoutComPayment\Model\Session\PaymentAttempt;
 use Magento\Framework\App\Action\HttpGetActionInterface;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Controller\Result\RedirectFactory;
@@ -23,27 +22,22 @@ class Status implements HttpGetActionInterface
      * @param PageFactory $resultPageFactory
      * @param RedirectFactory $resultRedirectFactory
      * @param MbWayOrderResolver $orderResolver
-     * @param PaymentAttempt $paymentAttempt
      */
     public function __construct(
         private readonly PageFactory $resultPageFactory,
         private readonly RedirectFactory $resultRedirectFactory,
-        private readonly MbWayOrderResolver $orderResolver,
-        private readonly PaymentAttempt $paymentAttempt
+        private readonly MbWayOrderResolver $orderResolver
     ) {
     }
 
     /**
      * Show payment status page, only for the MB WAY order placed in this checkout session
      *
-     * The page is also shown when that order is already gone but the session still holds its payment attempt,
-     * so the status component can tell the shopper the payment did not complete.
-     *
      * @return Page|Redirect
      */
     public function execute(): Page|Redirect
     {
-        if ($this->orderResolver->resolve() === null && $this->paymentAttempt->getMbWayAttempt() === null) {
+        if ($this->orderResolver->resolve() === null) {
             return $this->resultRedirectFactory->create()->setPath('checkout/cart');
         }
 

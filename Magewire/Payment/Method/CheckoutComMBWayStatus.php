@@ -14,12 +14,12 @@ use DateTimeZone;
 use Exception;
 use Magebit\CheckoutComPayment\Model\Order\MbWayOrderResolver;
 use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
-use Magebit\CheckoutComPayment\Model\Session\PaymentAttempt;
 use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\Message\ManagerInterface;
 use Magento\Framework\Phrase;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
+use Magento\Framework\Stdlib\DateTime\DateTime;
 use Magento\Framework\UrlInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 use Magewirephp\Magewire\Component;
@@ -34,8 +34,10 @@ use Throwable;
  * properties only drive the template; `checkOrderStatus()` is the `wire:poll` target.
  *
  * Polling always ends: on a success, on a failure (response code or terminal event type), when the order is
- * gone (the gateway deletes it after a failed payment when configured to), after MAX_WAIT_SECONDS, or on an
- * error. The template then shows a message for the outcome instead of the waiting text.
+ * gone (the gateway deletes it after a failed payment when configured to), MAX_WAIT_SECONDS after the order
+ * was placed, or on an error. The template then shows a message for the outcome instead of the waiting text.
+ * Only a reported failure gives the shopper the cart back; after the wait the payment may still complete in
+ * the MB WAY app, so the order and its cart are left as they are.
  */
 class CheckoutComMBWayStatus extends Component
 {
@@ -111,7 +113,7 @@ class CheckoutComMBWayStatus extends Component
      * @param UrlInterface $urlBuilder
      * @param MbWayOrderResolver $orderResolver
      * @param AttemptQuoteRestorer $quoteRestorer
-     * @param PaymentAttempt $paymentAttempt
+     * @param DateTime $dateTime
      */
     public function __construct(
         private readonly JsonSerializer $jsonSerializer,
@@ -122,7 +124,7 @@ class CheckoutComMBWayStatus extends Component
         private readonly UrlInterface $urlBuilder,
         private readonly MbWayOrderResolver $orderResolver,
         private readonly AttemptQuoteRestorer $quoteRestorer,
-        private readonly PaymentAttempt $paymentAttempt,
+        private readonly DateTime $dateTime,
     ) {
     }
 
@@ -138,45 +140,41 @@ class CheckoutComMBWayStatus extends Component
         }
 
         $order = null;
-        $attempt = null;
 
         try {
             $order = $this->orderResolver->resolve();
-            $attempt = $this->paymentAttempt->getMbWayAttempt();
 
-            if ($order === null && $attempt === null) {
+            if ($order === null) {
                 $this->conclude(self::OUTCOME_NOT_FOUND);
                 return;
             }
 
-            $orderId = $order !== null ? (int)$order->getEntityId() : (int)$attempt['order_id'];
-            $incrementId = $order !== null ? (string)$order->getIncrementId() : (string)$attempt['increment_id'];
-            $quoteId = $order !== null ? (int)$order->getQuoteId() : (int)$attempt['quote_id'];
+            $status = $this->getPaymentStatus(
+                $this->getWebhooksForOrder((int)$order->getEntityId(), (string)$order->getIncrementId())
+            );
 
-            $status = $this->getPaymentStatus($this->getWebhooksForOrder($orderId, $incrementId));
-
-            if ($status['state'] === self::OUTCOME_SUCCESS && $order !== null) {
+            if ($status['state'] === self::OUTCOME_SUCCESS) {
                 $this->conclude(self::OUTCOME_SUCCESS);
                 return;
             }
 
-            // A failure, or the order is gone: the gateway deletes it after a failed payment when configured to
-            if ($status['state'] === self::OUTCOME_DECLINED || $order === null) {
-                $this->conclude(self::OUTCOME_DECLINED, $quoteId, $order, $status['summary']);
+            if ($status['state'] === self::OUTCOME_DECLINED) {
+                $this->conclude(self::OUTCOME_DECLINED, $order, $status['summary']);
                 return;
             }
 
-            if ($this->hasTimedOut($order, $attempt)) {
+            if ($this->hasTimedOut($order)) {
+                // The payment may still be approved in the MB WAY app: keep the order and its cart as they are
                 $this->logger->warning('Checkout.com MB WAY: no payment outcome received in time', [
-                    'order_increment' => $incrementId,
+                    'order_increment' => $order->getIncrementId(),
                     'max_wait_seconds' => self::MAX_WAIT_SECONDS,
                 ]);
-                $this->conclude(self::OUTCOME_TIMEOUT, $quoteId, $order);
+                $this->stopPolling(self::OUTCOME_TIMEOUT);
             }
             // Otherwise all events are pending or unknown: continue polling
         } catch (Throwable $e) {
             $this->logger->error('Error checking order status via webhooks', [
-                'order_increment' => $order?->getIncrementId() ?? ($attempt['increment_id'] ?? 'unknown'),
+                'order_increment' => $order?->getIncrementId() ?? 'unknown',
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString()
             ]);
@@ -187,35 +185,29 @@ class CheckoutComMBWayStatus extends Component
     /**
      * Stop polling and send the shopper on
      *
-     * On a failure or timeout the cart of this order is given back (only that quote, and only if it is not
-     * active already) and the shopper is sent back with a message.
+     * On a reported failure the cart of this order is given back (only that quote, and only if it is not
+     * active already) and the shopper is sent back to the checkout with a message.
      *
-     * @param string $outcome
-     * @param int $quoteId quote of the polled order
-     * @param OrderInterface|null $order the polled order, when it still exists
+     * @param string $outcome OUTCOME_SUCCESS, OUTCOME_DECLINED or OUTCOME_NOT_FOUND
+     * @param OrderInterface|null $order the polled order of a failure
      * @param string|null $summary gateway response summary of a failure
      * @return void
      */
-    private function conclude(
-        string $outcome,
-        int $quoteId = 0,
-        ?OrderInterface $order = null,
-        ?string $summary = null
-    ): void {
+    private function conclude(string $outcome, ?OrderInterface $order = null, ?string $summary = null): void
+    {
         $this->stopPolling($outcome);
-        $this->paymentAttempt->clear();
 
         if ($outcome === self::OUTCOME_SUCCESS) {
             $this->redirect($this->urlBuilder->getUrl('checkout/onepage/success'));
             return;
         }
 
-        if ($quoteId > 0) {
+        if ($order !== null) {
             try {
-                $this->quoteRestorer->restore($quoteId, $order);
+                $this->quoteRestorer->restore((int)$order->getQuoteId(), $order);
             } catch (Throwable $e) {
                 $this->logger->error('Checkout.com MB WAY: the cart could not be restored', [
-                    'quote_id' => $quoteId,
+                    'quote_id' => $order->getQuoteId(),
                     'error' => $e->getMessage(),
                 ]);
             }
@@ -252,32 +244,27 @@ class CheckoutComMBWayStatus extends Component
             self::OUTCOME_DECLINED => $summary !== null && $summary !== ''
                 ? __('Your payment was declined. Reason: %1', $summary)
                 : __('Your MB WAY payment was not completed. Please try again or choose another payment method.'),
-            self::OUTCOME_TIMEOUT => __(
-                'We did not receive a confirmation of your MB WAY payment in time. If you approved it in the'
-                . ' MB WAY app, you will receive an order confirmation by email; otherwise please try again.'
-            ),
             default => __('We could not find an MB WAY payment waiting for confirmation.'),
         };
     }
 
     /**
-     * Whether the wait for the payment outcome is over
+     * Whether MAX_WAIT_SECONDS have passed since the order was placed
      *
-     * @param OrderInterface|null $order
-     * @param array|null $attempt
+     * @param OrderInterface $order
      * @return bool
      * @throws Exception
      */
-    private function hasTimedOut(?OrderInterface $order, ?array $attempt): bool
+    private function hasTimedOut(OrderInterface $order): bool
     {
-        $startedAt = (int)($attempt['started_at'] ?? 0);
-
-        if ($startedAt <= 0 && $order !== null && $order->getCreatedAt()) {
-            $startedAt = (new DateTimeImmutable((string)$order->getCreatedAt(), new DateTimeZone('UTC')))
-                ->getTimestamp();
+        if (!$order->getCreatedAt()) {
+            return false;
         }
 
-        return $startedAt > 0 && $this->paymentAttempt->now() - $startedAt >= self::MAX_WAIT_SECONDS;
+        // Magento stores created_at in UTC
+        $createdAt = (new DateTimeImmutable((string)$order->getCreatedAt(), new DateTimeZone('UTC')))->getTimestamp();
+
+        return $this->dateTime->gmtTimestamp() - $createdAt >= self::MAX_WAIT_SECONDS;
     }
 
     /**

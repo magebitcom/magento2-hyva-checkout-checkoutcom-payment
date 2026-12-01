@@ -24,16 +24,13 @@ use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApm;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComCard;
 use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
 use Magebit\CheckoutComPayment\Model\Magewire\Payment\CheckoutComPlaceOrderService;
-use Magebit\CheckoutComPayment\Model\Payment\PaymentReversal;
 use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
-use Magebit\CheckoutComPayment\Model\Session\PaymentAttempt;
 use Magebit\CheckoutComPayment\Test\Unit\Stub\CheckoutSessionStub;
 use Magebit\CheckoutComPayment\ViewModel\MbWay;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Exception\CouldNotSaveException;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Serialize\Serializer\Json;
-use Magento\Framework\Stdlib\DateTime\DateTime;
 use Magento\Payment\Model\MethodInterface;
 use Magento\Quote\Api\CartManagementInterface;
 use Magento\Quote\Model\Quote;
@@ -62,10 +59,8 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
     private CardPaymentMethod|MockObject $gatewayMethod;
     private OrderRepositoryInterface|MockObject $orderRepository;
     private AttemptQuoteRestorer|MockObject $quoteRestorer;
-    private PaymentReversal|MockObject $paymentReversal;
     private LoggerInterface|MockObject $psrLogger;
     private Utilities|MockObject $utilities;
-    private PaymentAttempt $paymentAttempt;
 
     protected function setUp(): void
     {
@@ -92,20 +87,9 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->gatewayMethod = $this->createMock(CardPaymentMethod::class);
         $this->orderRepository = $this->createMock(OrderRepositoryInterface::class);
         $this->quoteRestorer = $this->createMock(AttemptQuoteRestorer::class);
-        $this->paymentReversal = $this->createMock(PaymentReversal::class);
         $this->psrLogger = $this->createMock(LoggerInterface::class);
         $this->utilities = $this->createMock(Utilities::class);
         $this->utilities->method('setPaymentData')->willReturnArgument(0);
-
-        $store = $this->createMock(StoreInterface::class);
-        $store->method('getCode')->willReturn('default');
-        $store->method('getId')->willReturn(self::STORE_ID);
-        $storeManager = $this->createMock(StoreManagerInterface::class);
-        $storeManager->method('getStore')->willReturn($store);
-
-        $dateTime = $this->createMock(DateTime::class);
-        $dateTime->method('gmtTimestamp')->willReturn(1700000000);
-        $this->paymentAttempt = new PaymentAttempt($this->session, $dateTime, $storeManager);
     }
 
     public function testReturnsTheRealOrderIdOfAnAcceptedPayment(): void
@@ -120,8 +104,6 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
 
         $this->assertSame(self::ORDER_ENTITY_ID, $service->placeOrder($this->createQuote()));
         $this->assertSame('checkout/onepage/success', $service->getRedirectUrl($this->createQuote()));
-        $this->assertSame(PaymentAttempt::STATE_PLACED, $this->paymentAttempt->get()['state']);
-        $this->assertSame('pay_1', $this->paymentAttempt->get()['payment_id']);
     }
 
     public function testDeclineInPaymentFirstModeNeverRestoresAnotherOrdersCart(): void
@@ -135,7 +117,6 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
 
         $this->assertRefused('Your payment was declined. Reason: Insufficient Funds');
         $this->assertSame(0, $this->session->restoreQuoteCalls);
-        $this->assertNull($this->paymentAttempt->get());
     }
 
     public function testDeclineInOrderFirstModeRestoresOnlyTheAttemptsOrderOnce(): void
@@ -168,7 +149,7 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->assertRefused('Your payment was declined.');
     }
 
-    public function testVoidsTheAcceptedPaymentWhenTheOrderCannotBeSaved(): void
+    public function testKeepsTheOrderOfAnAcceptedPaymentWhenItCannotBeSaved(): void
     {
         $this->usePaymentFirst();
         $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->accepted());
@@ -176,56 +157,40 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
         $this->orderHandler->method('handleOrder')->willReturn($order);
         $this->orderRepository->method('save')->willThrowException(new CouldNotSaveException(__('db down')));
 
-        $this->paymentReversal->expects($this->once())->method('reverse')
-            ->with('pay_1', 'Authorized', self::RESERVED_ID)->willReturn(true);
-        $this->quoteRestorer->expects($this->once())->method('restore')->with(self::QUOTE_ID, $order);
-        $this->orderHandler->expects($this->once())->method('deleteOrder')->with($order);
-        $this->psrLogger->expects($this->never())->method('critical');
-
-        $this->assertRefused('Your order could not be completed, so your payment was cancelled. Please try again.');
-        $this->assertSame(PaymentAttempt::STATE_REVERSED, $this->paymentAttempt->get()['state']);
-    }
-
-    public function testVoidsTheAcceptedPaymentWhenThePaymentFirstOrderCannotBeCreated(): void
-    {
-        $this->usePaymentFirst();
-        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->accepted('Captured'));
-        $this->orderHandler->method('handleOrder')->willThrowException(new \RuntimeException('stock'));
         $this->quoteRestorer->expects($this->never())->method('restore');
+        $this->orderHandler->expects($this->never())->method('deleteOrder');
+        $this->orderStatusHandler->expects($this->never())->method('handleFailedPayment');
+        $this->psrLogger->expects($this->once())->method('critical')->with(
+            $this->stringContains('Reconcile the payment with the order manually'),
+            $this->callback(fn (array $context) => $context['payment_id'] === 'pay_1'
+                && $context['quote_id'] === self::QUOTE_ID
+                && $context['reference'] === self::RESERVED_ID
+                && $context['order_increment'] === '000000200')
+        );
 
-        $this->paymentReversal->expects($this->once())->method('reverse')
-            ->with('pay_1', 'Captured', self::RESERVED_ID)->willReturn(true);
-
-        $this->assertRefused('Your order could not be completed, so your payment was cancelled. Please try again.');
+        $this->assertRefused(
+            'We could not complete your order, but your payment may have been taken. Please do not pay'
+            . ' again; contact us and quote reference ' . self::RESERVED_ID . '.'
+        );
     }
 
-    public function testAsksToContactTheStoreWhenTheAcceptedPaymentCannotBeReversed(): void
+    public function testKeepsTheOrderOfAnAcceptedPaymentInOrderFirstMode(): void
     {
         $this->useOrderFirst();
         $order = $this->createOrder();
         $this->orderHandler->method('handleOrder')->willReturn($order);
-        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->accepted());
+        $this->gatewayMethod->method('sendPaymentRequest')->willReturn($this->accepted('Captured'));
         $this->utilities = $this->createMock(Utilities::class);
         $this->utilities->method('setPaymentData')->willThrowException(new \RuntimeException('broken'));
 
-        $this->paymentReversal->expects($this->once())->method('reverse')->willReturn(false);
         $this->quoteRestorer->expects($this->never())->method('restore');
         $this->orderStatusHandler->expects($this->never())->method('handleFailedPayment');
-        $this->psrLogger->expects($this->once())->method('critical')->with(
-            $this->stringContains('could not be voided or refunded'),
-            $this->callback(fn (array $context) => $context['payment_id'] === 'pay_1'
-                && $context['quote_id'] === self::QUOTE_ID
-                && $context['reference'] === '000000200')
+        $this->psrLogger->expects($this->once())->method('critical');
+
+        $this->assertRefused(
+            'We could not complete your order, but your payment may have been taken. Please do not pay'
+            . ' again; contact us and quote reference 000000200.'
         );
-
-        $message = 'We could not complete your order, but your payment may have been taken. Please do not pay'
-            . ' again; contact us and quote reference 000000200.';
-        $this->assertRefused($message);
-        $this->assertSame(PaymentAttempt::STATE_UNRECONCILED, $this->paymentAttempt->get()['state']);
-
-        // No silent retry: the same cart cannot be paid again in this session
-        $this->gatewayMethod->expects($this->never())->method('sendPaymentRequest');
-        $this->assertRefused($message);
     }
 
     public function testRefusesAnIncompleteMbWayPayloadBeforeReservingAnOrder(): void
@@ -268,7 +233,6 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
 
         $this->assertSame(self::ORDER_ENTITY_ID, $service->placeOrder($this->createQuote('checkoutcom_apm')));
         $this->assertSame('checkout_com/onepage/status', $service->getRedirectUrl($this->createQuote()));
-        $this->assertSame('mbway', $this->paymentAttempt->get()['source']);
     }
 
     public function testRefusesAnUnknownMethodAndAMissingToken(): void
@@ -346,8 +310,6 @@ class CheckoutComPlaceOrderServiceTest extends TestCase
             cartManagement: $this->createMock(CartManagementInterface::class),
             quoteRestorer: $this->quoteRestorer,
             apmDataValidator: new ApmDataValidator($this->createMock(MbWay::class)),
-            paymentAttempt: $this->paymentAttempt,
-            paymentReversal: $this->paymentReversal,
             orderData: $this->createMock(AbstractOrderData::class)
         );
     }
