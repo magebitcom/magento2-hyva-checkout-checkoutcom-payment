@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Magebit\CheckoutComPayment\Model\Quote;
 
 use Magento\Checkout\Model\Session as CheckoutSession;
+use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\Event\ManagerInterface as EventManager;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Api\CartRepositoryInterface;
@@ -29,11 +30,13 @@ class AttemptQuoteRestorer
      * @param CartRepositoryInterface $cartRepository
      * @param CheckoutSession $checkoutSession
      * @param EventManager $eventManager
+     * @param ResourceConnection $resourceConnection
      */
     public function __construct(
         private readonly CartRepositoryInterface $cartRepository,
         private readonly CheckoutSession $checkoutSession,
-        private readonly EventManager $eventManager
+        private readonly EventManager $eventManager,
+        private readonly ResourceConnection $resourceConnection
     ) {
     }
 
@@ -108,22 +111,33 @@ class AttemptQuoteRestorer
     /**
      * Take the quote of a payment that was accepted without a completed order out of use
      *
-     * The quote is deactivated and, when it is the session's cart, detached from the checkout session so the
-     * shopper starts with a new, empty cart: it can no longer be submitted, or paid for a second time.
-     * The given quote object itself is changed, so a later save of it keeps it inactive.
+     * The quote is detached from the checkout session first, so the shopper starts with a new, empty cart, and
+     * is then marked inactive directly in the database. The flag is always written: Magento may already have
+     * set it inactive on the object in memory and failed to save it, and in that case a signed-in shopper would
+     * otherwise get the still-active quote back on the next request and could pay for it a second time.
+     * The given quote object is also marked inactive, so a later save of it keeps it inactive.
      *
      * @param CartInterface $quote
      * @return void
+     * @throws \Throwable when the database write fails; the caller logs it for manual handling
      */
     public function release(CartInterface $quote): void
     {
-        if ($quote->getIsActive()) {
-            $quote->setIsActive(false);
-            $this->cartRepository->save($quote);
+        $quoteId = (int)$quote->getId();
+
+        if ($quoteId > 0 && (int)$this->checkoutSession->getQuoteId() === $quoteId) {
+            $this->checkoutSession->clearQuote();
         }
 
-        if ((int)$this->checkoutSession->getQuoteId() === (int)$quote->getId()) {
-            $this->checkoutSession->clearQuote();
+        $quote->setIsActive(false);
+
+        if ($quoteId > 0) {
+            $connection = $this->resourceConnection->getConnection();
+            $connection->update(
+                $this->resourceConnection->getTableName('quote'),
+                ['is_active' => 0],
+                ['entity_id = ?' => $quoteId]
+            );
         }
     }
 }

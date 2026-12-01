@@ -11,6 +11,8 @@ namespace Magebit\CheckoutComPayment\Test\Unit\Model\Quote;
 
 use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
 use Magebit\CheckoutComPayment\Test\Unit\Stub\CheckoutSessionStub;
+use Magento\Framework\App\ResourceConnection;
+use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\Event\ManagerInterface;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magento\Quote\Model\Quote;
@@ -37,7 +39,7 @@ class AttemptQuoteRestorerTest extends TestCase
             ->with('restore_quote', ['order' => $order, 'quote' => $quote]);
 
         $session = new CheckoutSessionStub(['last_real_order_id' => '000000042']);
-        $restorer = new AttemptQuoteRestorer($repository, $session, $events);
+        $restorer = new AttemptQuoteRestorer($repository, $session, $events, $this->createMock(ResourceConnection::class));
 
         $this->assertTrue($restorer->restore(7, $order));
         $this->assertSame($quote, $session->replacedQuote);
@@ -55,7 +57,7 @@ class AttemptQuoteRestorerTest extends TestCase
         $repository->expects($this->never())->method('save');
 
         $session = new CheckoutSessionStub();
-        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class), $this->createMock(ResourceConnection::class));
 
         $this->assertFalse($restorer->restore(7));
         $this->assertNull($session->replacedQuote);
@@ -73,7 +75,7 @@ class AttemptQuoteRestorerTest extends TestCase
         $repository->expects($this->never())->method('save');
 
         $session = new CheckoutSessionStub(['quote_id' => 9]);
-        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class), $this->createMock(ResourceConnection::class));
 
         $this->assertTrue($restorer->hasOtherActiveCart(7));
         $this->assertFalse($restorer->restore(7));
@@ -91,7 +93,8 @@ class AttemptQuoteRestorerTest extends TestCase
         $restorer = new AttemptQuoteRestorer(
             $repository,
             new CheckoutSessionStub(['quote_id' => 9]),
-            $this->createMock(ManagerInterface::class)
+            $this->createMock(ManagerInterface::class),
+            $this->createMock(ResourceConnection::class)
         );
 
         $this->assertFalse($restorer->hasOtherActiveCart(7));
@@ -109,23 +112,29 @@ class AttemptQuoteRestorerTest extends TestCase
         $restorer = new AttemptQuoteRestorer(
             $repository,
             new CheckoutSessionStub(),
-            $this->createMock(ManagerInterface::class)
+            $this->createMock(ManagerInterface::class),
+            $this->createMock(ResourceConnection::class)
         );
 
         $this->assertFalse($restorer->restore(7, $order));
         $this->assertFalse($restorer->restore(0));
     }
 
-    public function testReleaseDeactivatesTheQuoteAndDetachesItFromTheSession(): void
+    public function testReleaseDetachesTheSessionCartAndWritesTheFlagToTheDatabase(): void
     {
         $quote = $this->createQuote(7, true);
         $quote->expects($this->once())->method('setIsActive')->with(false)->willReturnSelf();
 
         $repository = $this->createMock(CartRepositoryInterface::class);
-        $repository->expects($this->once())->method('save')->with($quote);
+        $repository->expects($this->never())->method('save');
 
         $session = new CheckoutSessionStub(['quote_id' => 7]);
-        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+        $restorer = new AttemptQuoteRestorer(
+            $repository,
+            $session,
+            $this->createMock(ManagerInterface::class),
+            $this->expectDeactivation(7)
+        );
 
         $restorer->release($quote);
 
@@ -133,21 +142,80 @@ class AttemptQuoteRestorerTest extends TestCase
         $this->assertNull($session->values['quote_id']);
     }
 
+    public function testReleaseWritesTheFlagEvenWhenTheQuoteAlreadyReadsInactive(): void
+    {
+        // Magento sets is_active = 0 on the object before saving; if that save failed the row is still active
+        $quote = $this->createQuote(7, false);
+        $quote->expects($this->once())->method('setIsActive')->with(false)->willReturnSelf();
+
+        $session = new CheckoutSessionStub(['quote_id' => 7]);
+        $restorer = new AttemptQuoteRestorer(
+            $this->createMock(CartRepositoryInterface::class),
+            $session,
+            $this->createMock(ManagerInterface::class),
+            $this->expectDeactivation(7)
+        );
+
+        $restorer->release($quote);
+
+        $this->assertSame(1, $session->clearQuoteCalls);
+    }
+
     public function testReleaseLeavesAnotherSessionCartAttached(): void
     {
-        $quote = $this->createQuote(7, false);
-        $quote->expects($this->never())->method('setIsActive');
-
-        $repository = $this->createMock(CartRepositoryInterface::class);
-        $repository->expects($this->never())->method('save');
+        $quote = $this->createQuote(7, true);
 
         $session = new CheckoutSessionStub(['quote_id' => 9]);
-        $restorer = new AttemptQuoteRestorer($repository, $session, $this->createMock(ManagerInterface::class));
+        $restorer = new AttemptQuoteRestorer(
+            $this->createMock(CartRepositoryInterface::class),
+            $session,
+            $this->createMock(ManagerInterface::class),
+            $this->expectDeactivation(7)
+        );
 
         $restorer->release($quote);
 
         $this->assertSame(0, $session->clearQuoteCalls);
         $this->assertSame(9, $session->values['quote_id']);
+    }
+
+    public function testReleasePassesADatabaseFailureOnAfterDetachingTheCart(): void
+    {
+        $connection = $this->createMock(AdapterInterface::class);
+        $connection->method('update')->willThrowException(new \RuntimeException('db down'));
+        $resource = $this->createMock(ResourceConnection::class);
+        $resource->method('getConnection')->willReturn($connection);
+        $resource->method('getTableName')->willReturnArgument(0);
+
+        $session = new CheckoutSessionStub(['quote_id' => 7]);
+        $restorer = new AttemptQuoteRestorer(
+            $this->createMock(CartRepositoryInterface::class),
+            $session,
+            $this->createMock(ManagerInterface::class),
+            $resource
+        );
+
+        try {
+            $restorer->release($this->createQuote(7, true));
+            $this->fail('The database failure must reach the caller');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('db down', $e->getMessage());
+        }
+
+        $this->assertSame(1, $session->clearQuoteCalls);
+    }
+
+    private function expectDeactivation(int $quoteId): ResourceConnection
+    {
+        $connection = $this->createMock(AdapterInterface::class);
+        $connection->expects($this->once())->method('update')
+            ->with('quote', ['is_active' => 0], ['entity_id = ?' => $quoteId])
+            ->willReturn(1);
+        $resource = $this->createMock(ResourceConnection::class);
+        $resource->method('getConnection')->willReturn($connection);
+        $resource->method('getTableName')->willReturnArgument(0);
+
+        return $resource;
     }
 
     private function createQuote(int $id, bool $isActive): Quote
