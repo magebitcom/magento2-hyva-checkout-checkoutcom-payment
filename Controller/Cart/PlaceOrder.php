@@ -17,6 +17,7 @@ use Magento\Framework\Controller\Result\Json;
 use Magento\Framework\Controller\Result\JsonFactory;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
+use Magento\Framework\UrlInterface;
 use Magebit\CheckoutComPayment\Model\Magewire\Payment\CheckoutComPlaceOrderService;
 use Magebit\CheckoutComPayment\Magewire\Payment\Method\CheckoutComApplePay;
 
@@ -36,6 +37,7 @@ class PlaceOrder implements HttpPostActionInterface
      * @param CheckoutComPlaceOrderService $placeOrderService
      * @param JsonSerializer $jsonSerializer
      * @param LoggerInterface $logger
+     * @param UrlInterface $urlBuilder
      */
     public function __construct(
         private readonly RequestInterface $request,
@@ -44,6 +46,7 @@ class PlaceOrder implements HttpPostActionInterface
         private readonly CheckoutComPlaceOrderService $placeOrderService,
         private readonly JsonSerializer $jsonSerializer,
         private readonly LoggerInterface $logger,
+        private readonly UrlInterface $urlBuilder,
     ) {
     }
 
@@ -88,7 +91,7 @@ class PlaceOrder implements HttpPostActionInterface
             /** @noinspection PhpUndefinedMethodInspection */
             $this->checkoutSession->setData(CheckoutComApplePay::PAYMENT_SOURCE, $methodId);
 
-            // Place the order using the same service as checkout
+            // Place the order using the same service as checkout; a failure is thrown with the shopper's message
             try {
                 $orderId = $this->placeOrderService->placeOrder($quote);
             } finally {
@@ -97,20 +100,18 @@ class PlaceOrder implements HttpPostActionInterface
                 $this->checkoutSession->unsetData(CheckoutComApplePay::PAYMENT_TOKEN);
             }
 
-            $errorMessage = $this->placeOrderService->getErrorMessage();
-            $success = !$errorMessage;
-
-            if ($orderId) {
-                return $result->setData([
-                    'success' => $success,
-                    'error' => $errorMessage,
-                    'orderId' => $orderId,
-                    'redirectUrl' => $this->placeOrderService->getRedirectUrl($quote, $orderId)
-                ]);
-            } else {
-                throw new LocalizedException(__('Failed to place order.'));
-            }
-        } catch (\Exception $e) {
+            return $result->setData([
+                'success' => true,
+                'orderId' => $orderId,
+                'redirectUrl' => $this->urlBuilder->getUrl($this->placeOrderService->getRedirectUrl($quote, $orderId))
+            ]);
+        } catch (LocalizedException $e) {
+            $this->logger->error('Express payment - ' . $e->getMessage());
+            return $result->setData([
+                'success' => false,
+                'error' => $e->getMessage()
+            ]);
+        } catch (\Throwable $e) {
             $this->logger->error('Express payment - Exception: ' . $e->getMessage());
             return $result->setData([
                 'success' => false,

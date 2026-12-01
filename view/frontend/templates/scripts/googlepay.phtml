@@ -65,7 +65,10 @@ $orderData = $viewModels->require(Utilities::class);
 
         function createGooglePayClient() {
             return new window.google.payments.api.PaymentsClient({
-                environment: googlePayConfig.environment
+                environment: googlePayConfig.environment,
+                paymentDataCallbacks: {
+                    onPaymentAuthorized: onPaymentAuthorized
+                }
             });
         }
 
@@ -136,6 +139,7 @@ $orderData = $viewModels->require(Utilities::class);
                     merchantId: googlePayConfig.merchantId,
                     merchantName: googlePayConfig.merchantName
                 },
+                callbackIntents: ['PAYMENT_AUTHORIZATION'],
                 transactionInfo: {
                     totalPriceStatus: 'FINAL',
                     totalPrice: totalAmount.toFixed(2),
@@ -163,15 +167,48 @@ $orderData = $viewModels->require(Utilities::class);
                     return false;
                 }
 
-                // Place order through Magewire component
+                // Place order through Magewire component; on failure the server shows the shopper why
                 await googlePayComponent.setPaymentToken(tokenData);
-                await googlePayComponent.placeOrder();
+                const result = await googlePayComponent.placeOrder();
 
-                return true;
+                return isOrderPlaced(result);
             } catch (error) {
                 displayError('Failed to process Google Pay payment: ' + error.message);
                 return false;
             }
+        }
+
+        <?php
+        /**
+         * placeOrder() returns {success: true} only when the order was placed (Magewire 3); Magewire versions
+         * that do not return method results expose the same outcome as the placeOrderOutcome property.
+         */
+        ?>
+        function isOrderPlaced(result) {
+            if (result && typeof result === 'object' && typeof result.success === 'boolean') {
+                return result.success;
+            }
+
+            return googlePayComponent.get('placeOrderOutcome') === 'success';
+        }
+
+        <?php
+        /**
+         * The Google Pay sheet waits for this result: it completes with success only once the order was placed,
+         * and otherwise shows the error, letting the shopper try again or close the sheet.
+         */
+        ?>
+        function onPaymentAuthorized(paymentData) {
+            return processPayment(paymentData).then(isPlaced => isPlaced
+                ? { transactionState: 'SUCCESS' }
+                : {
+                    transactionState: 'ERROR',
+                    error: {
+                        intent: 'PAYMENT_AUTHORIZATION',
+                        reason: 'PAYMENT_DATA_INVALID',
+                        message: '<?= $escaper->escapeJs(__('Your payment could not be completed. Please try again or choose another payment method.')) ?>'
+                    }
+                });
         }
 
         function onGooglePayButtonClick(client) {
@@ -191,10 +228,8 @@ $orderData = $viewModels->require(Utilities::class);
                     // Create payment request with current total
                     const paymentDataRequest = createPaymentDataRequest(currentTotal);
 
+                    // The order is placed in onPaymentAuthorized(), before the sheet resolves
                     client.loadPaymentData(paymentDataRequest)
-                        .then(paymentData => {
-                            return processPayment(paymentData);
-                        })
                         .finally(() => {
                             window.dispatchEvent(new CustomEvent('magewire:loader:done'));
                         })

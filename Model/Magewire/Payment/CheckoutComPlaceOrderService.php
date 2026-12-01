@@ -32,7 +32,7 @@ use Magebit\CheckoutComPayment\Model\Quote\AttemptQuoteRestorer;
 use Magento\Checkout\Model\Session;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Exception\LocalizedException;
-use Magento\Framework\Message\ManagerInterface as MessageManagerInterface;
+use Magento\Framework\Phrase;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
 use Magento\Quote\Api\CartManagementInterface;
 use Magento\Quote\Api\Data\CartInterface;
@@ -82,7 +82,6 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
      * @param OrderRepositoryInterface $orderRepository
      * @param JsonSerializer $json
      * @param Config $config
-     * @param MessageManagerInterface $messageManager
      * @param CartManagementInterface $cartManagement
      * @param AttemptQuoteRestorer $quoteRestorer
      * @param ApmDataValidator $apmDataValidator
@@ -104,7 +103,6 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
         private readonly OrderRepositoryInterface $orderRepository,
         private readonly JsonSerializer $json,
         private readonly Config $config,
-        private readonly MessageManagerInterface $messageManager,
         CartManagementInterface $cartManagement,
         private readonly AttemptQuoteRestorer $quoteRestorer,
         private readonly ApmDataValidator $apmDataValidator,
@@ -116,209 +114,248 @@ class CheckoutComPlaceOrderService extends AbstractPlaceOrderService
     /**
      * Place order taking data from the session
      *
-     * The logic is based on \Magebit\CheckoutCom\Controller\Payment\PlaceOrder::execute
+     * The logic is based on \CheckoutCom\Magento2\Controller\Payment\PlaceOrder::execute
+     *
+     * Returns the entity id of the placed order. Any failure is thrown as a LocalizedException carrying the
+     * message for the shopper, which is how Hyva Checkout's place-order processor expects a failed placement.
      *
      * @param Quote $quote
-     * @return int
-     * @throws LocalizedException when a failed payment could not be cleaned up
+     * @return int the order entity id
+     * @throws LocalizedException when the order could not be placed or the payment failed
      */
     public function placeOrder(Quote $quote): int
     {
-        $url = '';
-        $message = '';
-        $debugMessage = '';
-        $success = false;
-        $log = true;
-        $order = null;
+        $this->urlRedirect = parent::REDIRECT_PATH;
+        $this->errorMessage = null;
         $this->isAttemptCleanedUp = false;
 
+        $method = (string)$quote->getPayment()->getMethod();
+        $data = $this->getPaymentData($method);
+
+        if ($data === null) {
+            // Not a Checkout.com method this service can pay with, or no valid alternative payment selected
+            $this->refuse(__('The selected payment method is not available.'));
+        }
+
+        if ($this->isEmptyCardToken($data)) {
+            $this->refuse(__('Please enter valid card details.'));
+        }
+
+        // The exact APM data sent to Checkout.com must be complete and valid before any order is reserved
+        $apmError = $method === 'checkoutcom_apm'
+            ? $this->apmDataValidator->validate((string)$data['source'], $data)
+            : null;
+
+        if ($apmError !== null) {
+            $this->refuse($apmError);
+        }
+
+        $order = null;
+        $failure = null;
+
         try {
-            $method = $quote->getPayment()->getMethod();
+            $paymentFirst = $this->config->isPaymentWithPaymentFirst();
+            $orderFirst = $this->config->isPaymentWithOrderFirst();
 
-            $data = match ($method) {
-                'checkoutcom_card_payment' => [
-                    'cardToken' => $this->session->getData(CheckoutComCard::PAYMENT_TOKEN),
-                    'cardBin' => $this->session->getData(CheckoutComCard::PAYMENT_CARD_BIN),
-                    'preferredScheme' => $this->session->getData(CheckoutComCard::PAYMENT_PREFERRED_SCHEME),
-                    'saveCard' => $this->session->getData(CheckoutComCard::SAVE_CARD),
-                ],
-                'checkoutcom_vault' => [
-                    'publicHash' => $this->session->getData(CheckoutComVault::PUBLIC_HASH)
-                ],
-                'checkoutcom_google_pay' => [
-                    'methodId' => 'checkoutcom_google_pay',
-                    'cardToken' => $this->session->getData(CheckoutComGooglePay::PAYMENT_TOKEN),
-                    'source' => $this->session->getData(CheckoutComGooglePay::PAYMENT_SOURCE)
-                ],
-                'checkoutcom_apple_pay' => [
-                    'methodId' => 'checkoutcom_apple_pay',
-                    'cardToken' => $this->session->getData(CheckoutComApplePay::PAYMENT_TOKEN),
-                    'source' => $this->session->getData(CheckoutComApplePay::PAYMENT_SOURCE)
-                ],
-                'checkoutcom_apm' => $this->getApmData(),
-                default => null
-            };
+            // Reserve an order number
+            $reservedOrderId = $paymentFirst ? $this->quoteHandler->getReference($quote) : null;
 
-            if ($data !== null) {
-                $data['methodId'] = $method;
-            }
+            // Create order if it is needed before payment
+            $order = $orderFirst ? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote) : null;
 
-            // The exact APM data sent to Checkout.com must be complete and valid before any order is reserved
-            $apmError = $data !== null && $method === 'checkoutcom_apm'
-                ? $this->apmDataValidator->validate((string)$data['source'], $data)
-                : null;
+            if (($paymentFirst && $this->quoteHandler->isQuote($quote) && $reservedOrderId !== null)
+                || ($orderFirst && $this->orderHandler->isOrder($order))
+            ) {
+                $placedOrder = $this->processPayment($quote, $order, $data, (string)$reservedOrderId, $failure);
 
-            if ($apmError !== null) {
-                $message = $apmError;
-            } elseif ($data !== null && !$this->isEmptyCardToken($data)) {
-                // Reserved an order
-                /** @var string $reservedOrderId */
-                $reservedOrderId = $this->config->isPaymentWithPaymentFirst() ? $this->quoteHandler->getReference($quote) : null;
-
-                //Create order if it is needed before payment
-                $order = $this->config->isPaymentWithOrderFirst() ? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote) : null;
-
-                // Process the payment
-                if (($this->config->isPaymentWithPaymentFirst() && $this->quoteHandler->isQuote($quote) && $reservedOrderId !== null)
-                    || ($this->config->isPaymentWithOrderFirst() && $this->orderHandler->isOrder($order))
-                ) {
-                    $log = false;
-                    // Get the debug config value
-                    $debug = $this->scopeConfig->getValue(
-                        'settings/checkoutcom_configuration/debug',
-                        ScopeInterface::SCOPE_STORE
-                    );
-
-                    // Get the gateway response config value
-                    $gatewayResponses = $this->scopeConfig->getValue(
-                        'settings/checkoutcom_configuration/gateway_responses',
-                        ScopeInterface::SCOPE_STORE
-                    );
-
-                    //Init values to request payment
-                    $amount = (float)$this->config->isPaymentWithPaymentFirst() ? $quote->getGrandTotal() : $order->getGrandTotal();
-                    $currency = (string)$this->config->isPaymentWithPaymentFirst() ? $quote->getQuoteCurrencyCode() : $order->getOrderCurrencyCode();
-                    $reference = (string)$this->config->isPaymentWithPaymentFirst() ? $reservedOrderId : $order->getIncrementId();
-
-                    // Get response and success
-                    $response = $this->requestPayment($quote, $data, $amount, $currency, $reference);
-
-                    // Logging
-                    $this->logger->display($response);
-
-                    // Get the store code
-                    $storeCode = $this->storeManager->getStore()->getCode();
-
-                    // Process the response
-                    $api = $this->apiHandler->init($storeCode, ScopeInterface::SCOPE_STORE);
-
-                    // Check if response is declined immediately
-                    $isDeclined = isset($response['status']) && $response['status'] === 'Declined';
-
-                    // Check if it's MB WAY payment
-                    $isMbWay = isset($data['source']) && $data['source'] === 'mbway';
-
-                    // Standard API response validation
-                    $isValidResponse = $api->isValidResponse($response);
-
-                    if ($isValidResponse && !$isDeclined) {
-                        // Create an order if processing is payment first
-                        $order = $order === null ? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote) : $order;
-
-                        // Add the payment info to the order
-                        $order = $this->utilities->setPaymentData($order, $response, $data);
-
-                        // Set order status to pending payment
-                        $order->setStatus('awaiting_payment');
-
-                        // Check for redirection
-                        if (isset($response['_links']['redirect']['href'])) {
-                            $url = $response['_links']['redirect']['href'];
-                        }
-
-                        // Special handling for MB WAY
-                        if ($isMbWay) {
-                            // Redirect to waiting page - order increment will be retrieved from getLastRealOrder()
-                            $this->setUrlRedirect('checkout_com/onepage/status');
-                        }
-
-                        // Save the order
-                        $this->orderRepository->save($order);
-                        // Update the response parameters
-                        $success = true;
-                    } else {
-                        // Payment failed or declined
-                        if ($isDeclined) {
-                            // Handle declined payment specifically
-                            if (isset($response['response_summary'])) {
-                                $message = __('Your payment was declined. Reason: %1', $response['response_summary']);
-                            } else {
-                                $message = __('Your payment was declined.');
-                            }
-                        } elseif (isset($response['response_code'])) {
-                            $message = $this->paymentErrorHandler->getErrorMessage($response['response_code']);
-                        } else {
-                            $message = __('The transaction could not be processed.');
-                            if ($debug && $gatewayResponses) {
-                                $debugMessage = $this->json->serialize($response);
-                            }
-                        }
-
-                        // Give the cart back and handle the order this attempt created
-                        $this->cleanupFailedAttempt($quote, $order);
-                    }
-                } else {
-                    // Payment failed
-                    $message = __('The order could not be processed.');
+                if ($placedOrder !== null) {
+                    return (int)$placedOrder->getEntityId();
                 }
-            } elseif ($data === null) {
-                // Not a Checkout.com method this service can pay with, or no valid alternative payment selected
-                $message = __('The selected payment method is not available.');
             } else {
-                // No token found
-                $message = __('Please enter valid card details.');
+                $failure = __('The order could not be processed.');
             }
         } catch (Throwable $e) {
-            $message = __('The transaction could not be processed. It is highly likely that the used card has issues, or that the given shipping or billing details contain problematic data.');
+            $failure = __('The transaction could not be processed. It is highly likely that the used card has issues, or that the given shipping or billing details contain problematic data.');
             if (isset($e->error_details)) {
                 $this->logger->write("Checkout.com API error: " . json_encode($e->error_details ?? []));
             }
-            $success = false;
             $this->logger->write($e->getMessage());
-
-            try {
-                $this->cleanupFailedAttempt($quote, $order);
-            } catch (Throwable $cleanupException) {
-                // The shopper still gets the payment failure below; the cleanup is not retried
-                $this->psrLogger->critical('Checkout.com: failed payment could not be cleaned up', [
-                    'quote_id' => $quote->getId(),
-                    'order_increment' => $this->orderHandler->isOrder($order) ? $order->getIncrementId() : null,
-                    'payment_error' => $e->getMessage(),
-                    'cleanup_error' => $cleanupException->getMessage(),
-                ]);
-            }
-        } finally {
-            if ($log) {
-                $this->logger->write($message);
-            }
-
-            if ($success) {
-                if ($url) {
-                    $this->setUrlRedirect($url);
-                }
-            } else {
-                $this->errorMessage = $message ? (string)$message: 'An error has occurred, please select another payment method';
-                $this->messageManager->addErrorMessage(__($this->errorMessage));
-
-                if ($debugMessage) {
-                    $this->logger->write($debugMessage);
-                }
-
-                $this->setUrlRedirect('hyva_checkout/index');
-            }
         }
 
-        return 1;
+        $this->logger->write((string)$failure);
+
+        try {
+            $this->cleanupFailedAttempt($quote, $order);
+        } catch (Throwable $cleanupException) {
+            // The shopper still gets the payment failure below; the cleanup is not retried
+            $this->psrLogger->critical('Checkout.com: failed payment could not be cleaned up', [
+                'quote_id' => $quote->getId(),
+                'order_increment' => $this->orderHandler->isOrder($order) ? $order->getIncrementId() : null,
+                'payment_error' => (string)$failure,
+                'cleanup_error' => $cleanupException->getMessage(),
+            ]);
+        }
+
+        $this->refuse($failure);
+    }
+
+    /**
+     * Request the payment and, when the gateway accepts it, complete and save the order
+     *
+     * @param Quote $quote
+     * @param Order|null $order the order created before the payment (order-first mode)
+     * @param array $data
+     * @param string $reservedOrderId the reserved order number (payment-first mode)
+     * @param Phrase|string|null $failure set to the message for the shopper when the gateway refuses the payment
+     * @return Order|null the saved order, or null when the payment was refused
+     * @throws LocalizedException|Throwable
+     */
+    private function processPayment(
+        Quote $quote,
+        ?Order $order,
+        array $data,
+        string $reservedOrderId,
+        Phrase|string|null &$failure
+    ): ?Order {
+        $paymentFirst = $order === null;
+
+        // Init values to request payment
+        $amount = (float)($paymentFirst ? $quote->getGrandTotal() : $order->getGrandTotal());
+        $currency = (string)($paymentFirst ? $quote->getQuoteCurrencyCode() : $order->getOrderCurrencyCode());
+        $reference = $paymentFirst ? $reservedOrderId : (string)$order->getIncrementId();
+
+        // Get response and success
+        $response = $this->requestPayment($quote, $data, $amount, $currency, $reference);
+
+        // Logging
+        $this->logger->display($response);
+
+        // Process the response
+        $storeCode = $this->storeManager->getStore()->getCode();
+        $api = $this->apiHandler->init($storeCode, ScopeInterface::SCOPE_STORE);
+
+        // Check if response is declined immediately
+        $isDeclined = is_array($response) && ($response['status'] ?? null) === 'Declined';
+
+        // Standard API response validation; the APM method returns null for an unsupported currency
+        $isValidResponse = is_array($response) && $api->isValidResponse($response);
+
+        if (!$isValidResponse || $isDeclined) {
+            $failure = $this->getRefusalMessage($response, $isDeclined);
+
+            return null;
+        }
+
+        // Create an order if processing is payment first
+        $order = $order ?? $this->orderHandler->setMethodId($data['methodId'])->handleOrder($quote);
+
+        // Add the payment info to the order
+        $order = $this->utilities->setPaymentData($order, $response, $data);
+
+        // Set order status to pending payment
+        $order->setStatus('awaiting_payment');
+
+        // Save the order
+        $this->orderRepository->save($order);
+
+        // MB WAY is confirmed in the shopper's app: wait for it on the status page
+        if (($data['source'] ?? null) === 'mbway') {
+            $this->setUrlRedirect('checkout_com/onepage/status');
+        }
+
+        // Check for redirection, e.g. 3-D Secure
+        if (isset($response['_links']['redirect']['href'])) {
+            $this->setUrlRedirect((string)$response['_links']['redirect']['href']);
+        }
+
+        return $order;
+    }
+
+    /**
+     * Get the message for the shopper when the gateway refused the payment
+     *
+     * @param array|null $response
+     * @param bool $isDeclined
+     * @return Phrase|string
+     */
+    private function getRefusalMessage(?array $response, bool $isDeclined): Phrase|string
+    {
+        if ($isDeclined) {
+            return isset($response['response_summary'])
+                ? __('Your payment was declined. Reason: %1', $response['response_summary'])
+                : __('Your payment was declined.');
+        }
+
+        if (isset($response['response_code'])) {
+            return $this->paymentErrorHandler->getErrorMessage((string)$response['response_code']);
+        }
+
+        $debug = $this->scopeConfig->getValue('settings/checkoutcom_configuration/debug', ScopeInterface::SCOPE_STORE);
+        $gatewayResponses = $this->scopeConfig->getValue(
+            'settings/checkoutcom_configuration/gateway_responses',
+            ScopeInterface::SCOPE_STORE
+        );
+
+        if ($debug && $gatewayResponses) {
+            $this->logger->write($this->json->serialize($response));
+        }
+
+        return __('The transaction could not be processed.');
+    }
+
+    /**
+     * Get the payment request data of a payment method from the session
+     *
+     * @param string $method
+     * @return array|null null when this service cannot pay with the method
+     */
+    private function getPaymentData(string $method): ?array
+    {
+        $data = match ($method) {
+            'checkoutcom_card_payment' => [
+                'cardToken' => $this->session->getData(CheckoutComCard::PAYMENT_TOKEN),
+                'cardBin' => $this->session->getData(CheckoutComCard::PAYMENT_CARD_BIN),
+                'preferredScheme' => $this->session->getData(CheckoutComCard::PAYMENT_PREFERRED_SCHEME),
+                'saveCard' => $this->session->getData(CheckoutComCard::SAVE_CARD),
+            ],
+            'checkoutcom_vault' => [
+                'publicHash' => $this->session->getData(CheckoutComVault::PUBLIC_HASH)
+            ],
+            'checkoutcom_google_pay' => [
+                'cardToken' => $this->session->getData(CheckoutComGooglePay::PAYMENT_TOKEN),
+                'source' => $this->session->getData(CheckoutComGooglePay::PAYMENT_SOURCE)
+            ],
+            'checkoutcom_apple_pay' => [
+                'cardToken' => $this->session->getData(CheckoutComApplePay::PAYMENT_TOKEN),
+                'source' => $this->session->getData(CheckoutComApplePay::PAYMENT_SOURCE)
+            ],
+            'checkoutcom_apm' => $this->getApmData(),
+            default => null
+        };
+
+        if ($data !== null) {
+            $data['methodId'] = $method;
+        }
+
+        return $data;
+    }
+
+    /**
+     * Refuse the placement with a message for the shopper
+     *
+     * @param Phrase|string|null $message
+     * @return never
+     * @throws LocalizedException
+     */
+    private function refuse(Phrase|string|null $message): never
+    {
+        $phrase = $message instanceof Phrase
+            ? $message
+            : __((string)$message ?: 'An error has occurred, please select another payment method');
+
+        $this->errorMessage = (string)$phrase;
+
+        throw new LocalizedException($phrase);
     }
 
     /**

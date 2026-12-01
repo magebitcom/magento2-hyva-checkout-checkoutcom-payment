@@ -161,12 +161,33 @@ $orderData = $viewModels->require(Utilities::class);
             }
         }
 
+        <?php
+        /**
+         * placeOrder() returns {success: true} only when the order was placed (Magewire 3); Magewire versions
+         * that do not return method results expose the same outcome as the placeOrderOutcome property.
+         */
+        ?>
+        function isOrderPlaced(result) {
+            if (result && typeof result === 'object' && typeof result.success === 'boolean') {
+                return result.success;
+            }
+
+            return applePayComponent.get('placeOrderOutcome') === 'success';
+        }
+
         async function handlePaymentAuthorized(event) {
             try {
                 await applePayComponent.setPaymentToken(event.payment.token);
-                await applePayComponent.placeOrder();
+                const result = await applePayComponent.placeOrder();
 
-                applePaySession.completePayment(ApplePaySession.STATUS_SUCCESS);
+                if (isOrderPlaced(result)) {
+                    applePaySession.completePayment(ApplePaySession.STATUS_SUCCESS);
+                    return;
+                }
+
+                // The server has already shown the shopper why the order was not placed
+                applePaySession.completePayment(ApplePaySession.STATUS_FAILURE);
+                hideLoader();
             } catch (error) {
                 applePaySession.completePayment(ApplePaySession.STATUS_FAILURE);
                 displayError('Error processing payment: ' + error.message);
