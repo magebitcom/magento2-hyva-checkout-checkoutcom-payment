@@ -14,10 +14,10 @@ use Exception;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\Message\ManagerInterface;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
+use Magento\Framework\UrlInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
 use Magewirephp\Magewire\Component;
-use Magewirephp\Magewire\Model\Concern\Redirect as RedirectTrait;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -29,8 +29,6 @@ use Psr\Log\LoggerInterface;
  */
 class CheckoutComMBWayStatus extends Component
 {
-    use RedirectTrait;
-
     /**
      * Payment method code of the orders this page reports on
      */
@@ -66,6 +64,7 @@ class CheckoutComMBWayStatus extends Component
      * @param ManagerInterface $messageManager
      * @param Config $config
      * @param ResourceConnection $resourceConnection
+     * @param UrlInterface $urlBuilder
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
@@ -74,6 +73,7 @@ class CheckoutComMBWayStatus extends Component
         private readonly ManagerInterface $messageManager,
         private readonly Config $config,
         private readonly ResourceConnection $resourceConnection,
+        private readonly UrlInterface $urlBuilder,
     ) {
     }
 
@@ -262,7 +262,7 @@ class CheckoutComMBWayStatus extends Component
 
         if ($hasSuccessCode || $hasAdditionalSuccessEvent) {
             $this->stopPolling();
-            $this->redirect('checkout/onepage/success');
+            $this->redirect($this->urlBuilder->getUrl('checkout/onepage/success'));
             return;
         }
 
@@ -272,7 +272,7 @@ class CheckoutComMBWayStatus extends Component
                 __('Your payment was declined. Reason: %1', $lastResponseSummary)
             );
             $this->stopPolling();
-            $this->redirect('hyva_checkout/index');
+            $this->redirect($this->urlBuilder->getUrl('hyva_checkout/index'));
             return;
         }
         // If we reach here, all events are pending or unknown - continue polling

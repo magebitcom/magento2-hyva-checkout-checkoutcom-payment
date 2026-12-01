@@ -14,6 +14,7 @@ use Magebit\CheckoutComPayment\ViewModel\Utilities;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Exception\NoSuchEntityException;
+use Magento\Framework\UrlInterface;
 use Magewirephp\Magewire\Component;
 
 class CheckoutComGooglePay extends Component
@@ -49,11 +50,13 @@ class CheckoutComGooglePay extends Component
      * @param CheckoutSession $checkoutSession
      * @param CheckoutComPlaceOrderService $placeOrderService
      * @param Utilities $checkoutViewModel
+     * @param UrlInterface $urlBuilder
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
         private readonly CheckoutComPlaceOrderService $placeOrderService,
-        private readonly Utilities $checkoutViewModel
+        private readonly Utilities $checkoutViewModel,
+        private readonly UrlInterface $urlBuilder
     ) {
     }
 
@@ -118,8 +121,9 @@ class CheckoutComGooglePay extends Component
         }
 
         if ($orderId) {
+            // Magewire redirects the browser to the URL as given: turn a route path into an absolute URL
             $redirectUrl = $this->placeOrderService->getRedirectUrl($quote, $orderId);
-            $this->redirect($redirectUrl, null, true);
+            $this->redirect($this->urlBuilder->getUrl($redirectUrl));
         }
     }
 }
