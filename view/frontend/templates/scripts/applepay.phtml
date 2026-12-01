@@ -163,25 +163,37 @@ $orderData = $viewModels->require(Utilities::class);
 
         <?php
         /**
-         * placeOrder() returns {success: true} only when the order was placed (Magewire 3); Magewire versions
-         * that do not return method results expose the same outcome as the placeOrderOutcome property.
+         * placeOrder() returns {success, redirectUrl} (Magewire 3); Magewire versions that do not return method
+         * results expose the outcome and URL as the placeOrderOutcome and placeOrderRedirectUrl properties.
          */
         ?>
-        function isOrderPlaced(result) {
+        function getPlacementResult(result) {
             if (result && typeof result === 'object' && typeof result.success === 'boolean') {
-                return result.success;
+                return result;
             }
 
-            return applePayComponent.get('placeOrderOutcome') === 'success';
+            return {
+                success: applePayComponent.get('placeOrderOutcome') === 'success',
+                redirectUrl: applePayComponent.get('placeOrderRedirectUrl')
+            };
         }
 
+        <?php
+        /**
+         * The component does not redirect: the sheet is completed first, and only then does the page navigate.
+         */
+        ?>
         async function handlePaymentAuthorized(event) {
             try {
                 await applePayComponent.setPaymentToken(event.payment.token);
-                const result = await applePayComponent.placeOrder();
+                const result = getPlacementResult(await applePayComponent.placeOrder());
 
-                if (isOrderPlaced(result)) {
+                if (result.success) {
                     applePaySession.completePayment(ApplePaySession.STATUS_SUCCESS);
+
+                    if (result.redirectUrl) {
+                        window.location.assign(result.redirectUrl);
+                    }
                     return;
                 }
 

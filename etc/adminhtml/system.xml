@@ -42,6 +42,12 @@
                         <comment>Measured in pixels (px). Default is 8px (Hyva Checkout styling)</comment>
                         <validate>validate-number validate-zero-or-greater</validate>
                     </field>
+                    <field id="acquirer_country" translate="label comment" type="select" sortOrder="46" showInDefault="1" showInWebsite="1" showInStore="1">
+                        <label>Acquirer country</label>
+                        <source_model>Magento\Directory\Model\Config\Source\Country</source_model>
+                        <config_path>payment/checkoutcom_google_pay/acquirer_country</config_path>
+                        <comment>Country of your acquiring bank (your Checkout.com entity), sent to Google Pay as transactionInfo.countryCode. Required in the EEA and other countries with Strong Customer Authentication. When empty, the store's default country (General > Country Options) is used.</comment>
+                    </field>
                 </group>
                 <group id="checkoutcom_apple_pay">
                     <field id="apple_pay_button_radius" translate="label" type="text" sortOrder="45" showInDefault="1" showInWebsite="1" showInStore="0">

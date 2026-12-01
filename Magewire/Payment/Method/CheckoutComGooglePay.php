@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Magewire\Payment\Method;
 
+use Magebit\CheckoutComPayment\Model\GooglePay\TransactionInfoProvider;
 use Magebit\CheckoutComPayment\Model\Magewire\Payment\CheckoutComPlaceOrderService;
 use Magebit\CheckoutComPayment\ViewModel\Utilities;
 use Magento\Checkout\Model\Session as CheckoutSession;
@@ -47,6 +48,15 @@ class CheckoutComGooglePay extends Component
     public string $placeOrderOutcome = '';
 
     /**
+     * Absolute URL the wallet script navigates to once the payment sheet is completed, after a placed order
+     *
+     * Set by the server with the outcome; like placeOrderOutcome it only informs the script.
+     *
+     * @var string
+     */
+    public string $placeOrderRedirectUrl = '';
+
+    /**
      * Google Pay session storage constants
      */
     public const PAYMENT_TOKEN = 'checkout_com_google_pay_token';
@@ -63,14 +73,31 @@ class CheckoutComGooglePay extends Component
      * @param Utilities $checkoutViewModel
      * @param UrlInterface $urlBuilder
      * @param LoggerInterface $logger
+     * @param TransactionInfoProvider $transactionInfoProvider
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
         private readonly CheckoutComPlaceOrderService $placeOrderService,
         private readonly Utilities $checkoutViewModel,
         private readonly UrlInterface $urlBuilder,
-        private readonly LoggerInterface $logger
+        private readonly LoggerInterface $logger,
+        private readonly TransactionInfoProvider $transactionInfoProvider
     ) {
+    }
+
+    /**
+     * Get the Google Pay TransactionInfo of the current quote, built from its totals on the server
+     *
+     * @return array
+     */
+    public function getTransactionInfo(): array
+    {
+        try {
+            return $this->transactionInfoProvider->get($this->checkoutSession->getQuote());
+        } catch (Throwable $e) {
+            $this->logger->error('Checkout.com Google Pay: transaction info failed', ['exception' => $e]);
+            return [];
+        }
     }
 
     /**
@@ -112,13 +139,16 @@ class CheckoutComGooglePay extends Component
      * the token is single use and is removed after the attempt.
      *
      * Returns the outcome to the wallet script, which completes the payment sheet with success only when the
-     * order was placed. A failure is also shown to the shopper as an error message.
+     * order was placed, and only then navigates to the returned URL. The component never redirects itself:
+     * Magewire applies a redirect effect before it resolves the method's promise, which could navigate away
+     * before the sheet is completed. A failure is also shown to the shopper as an error message.
      *
-     * @return array{success: bool}
+     * @return array{success: bool, redirectUrl?: string, message?: string}
      */
     public function placeOrder(): array
     {
         $this->placeOrderOutcome = 'failure';
+        $this->placeOrderRedirectUrl = '';
         $quote = $this->checkoutSession->getQuote();
 
         if ($quote->getPayment()->getMethod() !== self::METHOD_CODE
@@ -132,7 +162,7 @@ class CheckoutComGooglePay extends Component
             $orderId = $this->placeOrderService->placeOrder($quote);
         } catch (LocalizedException $e) {
             $this->dispatchErrorMessage($e->getMessage());
-            return ['success' => false];
+            return ['success' => false, 'message' => $e->getMessage()];
         } catch (Throwable $e) {
             $this->logger->error('Checkout.com Google Pay: place order failed', ['exception' => $e]);
             $this->dispatchErrorMessage(__('Something went wrong while processing your order. Please try again.'));
@@ -142,12 +172,12 @@ class CheckoutComGooglePay extends Component
             $this->checkoutSession->unsetData(self::PAYMENT_TOKEN);
         }
 
+        // A route path becomes an absolute URL; an absolute URL (e.g. 3-D Secure) is returned as it is
+        $this->placeOrderRedirectUrl = $this->urlBuilder->getUrl(
+            $this->placeOrderService->getRedirectUrl($quote, $orderId)
+        );
         $this->placeOrderOutcome = 'success';
 
-        // Magewire redirects the browser to the URL as given: turn a route path into an absolute URL
-        $redirectUrl = $this->placeOrderService->getRedirectUrl($quote, $orderId);
-        $this->redirect($this->urlBuilder->getUrl($redirectUrl));
-
-        return ['success' => true];
+        return ['success' => true, 'redirectUrl' => $this->placeOrderRedirectUrl];
     }
 }

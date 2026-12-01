@@ -9,7 +9,6 @@ declare(strict_types=1);
 
 use Magebit\CheckoutComPayment\Helper\Config;
 use Magebit\CheckoutComPayment\ViewModel\GooglePay;
-use Magebit\CheckoutComPayment\ViewModel\Utilities;
 use Hyva\Theme\Model\ViewModelRegistry;
 use Magento\Framework\Escaper;
 use Magento\Framework\View\Element\Template;
@@ -20,7 +19,6 @@ use Magento\Framework\View\Element\Template;
 
 $mainConfig = $viewModels->require(Config::class);
 $googleConfig = $viewModels->require(GooglePay::class);
-$orderData = $viewModels->require(Utilities::class);
 ?>
 <script>
     function initCheckoutComGooglePay(componentName) {
@@ -35,8 +33,7 @@ $orderData = $viewModels->require(Utilities::class);
             gatewayMerchantId: '<?= $escaper->escapeJs($mainConfig->getPublicKey()) ?>',
             buttonColor: '<?= $escaper->escapeJs($googleConfig->getGoogleButtonStyle()) ?>',
             buttonRadius: '<?= $escaper->escapeJs($googleConfig->getGoogleButtonRadius()) ?>',
-            allowedCardNetworks: <?= /** noEscape */ json_encode($googleConfig->getGoogleAllowedCardNetworks()) ?>,
-            currency: '<?= $escaper->escapeJs($orderData->getCurrency()) ?>'
+            allowedCardNetworks: <?= /** noEscape */ json_encode($googleConfig->getGoogleAllowedCardNetworks()) ?>
         };
 
         const baseRequest = {
@@ -119,7 +116,13 @@ $orderData = $viewModels->require(Utilities::class);
             return true;
         }
 
-        function createPaymentDataRequest(totalAmount) {
+        <?php
+        /**
+         * transactionInfo comes from the server (the quote's totals, the acquirer country): Google Pay requires
+         * countryCode in the EEA, checkoutOption, and displayItems with totalPriceLabel for PAYMENT_AUTHORIZATION.
+         */
+        ?>
+        function createPaymentDataRequest(transactionInfo) {
             return Object.assign({}, baseRequest, {
                 allowedPaymentMethods: [{
                     type: 'CARD',
@@ -140,12 +143,39 @@ $orderData = $viewModels->require(Utilities::class);
                     merchantName: googlePayConfig.merchantName
                 },
                 callbackIntents: ['PAYMENT_AUTHORIZATION'],
-                transactionInfo: {
-                    totalPriceStatus: 'FINAL',
-                    totalPrice: totalAmount.toFixed(2),
-                    currencyCode: googlePayConfig.currency
-                }
+                transactionInfo: transactionInfo
             });
+        }
+
+        function isValidTransactionInfo(transactionInfo) {
+            return transactionInfo
+                && typeof transactionInfo === 'object'
+                && /^[0-9]+(\.[0-9][0-9])?$/.test(String(transactionInfo.totalPrice || ''))
+                && /^[A-Z]{3}$/.test(String(transactionInfo.currencyCode || ''))
+                && /^[A-Z]{2}$/.test(String(transactionInfo.countryCode || ''));
+        }
+
+        <?php
+        /**
+         * Google Pay must receive the onPaymentAuthorized answer within 30 seconds. The placement gets
+         * CALLBACK_BUDGET_MS; when the server has not answered by then, the sheet shows a "still processing"
+         * error. The placement is never sent twice from this page: a retry in the sheet waits for the same
+         * request (the server also refuses a second payment while the first holds the cart), and a placement
+         * that completes after the sheet gave up still takes the shopper to its result.
+         */
+        ?>
+        const CALLBACK_BUDGET_MS = 25000;
+        const STILL_PROCESSING = {};
+        let placement = null;
+        let navigated = false;
+
+        function navigateTo(url) {
+            if (navigated || !url) {
+                return;
+            }
+
+            navigated = true;
+            window.location.assign(url);
         }
 
         async function processPayment(paymentData) {
@@ -164,79 +194,139 @@ $orderData = $viewModels->require(Utilities::class);
 
                 if (!tokenData) {
                     displayError('Invalid payment data received from Google Pay');
-                    return false;
+                    return { success: false };
                 }
 
                 // Place order through Magewire component; on failure the server shows the shopper why
                 await googlePayComponent.setPaymentToken(tokenData);
                 const result = await googlePayComponent.placeOrder();
 
-                return isOrderPlaced(result);
+                return getPlacementResult(result);
             } catch (error) {
                 displayError('Failed to process Google Pay payment: ' + error.message);
-                return false;
+                return { success: false };
             }
         }
 
         <?php
         /**
-         * placeOrder() returns {success: true} only when the order was placed (Magewire 3); Magewire versions
-         * that do not return method results expose the same outcome as the placeOrderOutcome property.
+         * placeOrder() returns {success, redirectUrl, message} (Magewire 3); Magewire versions that do not
+         * return method results expose the outcome and URL as the placeOrderOutcome and placeOrderRedirectUrl
+         * properties.
          */
         ?>
-        function isOrderPlaced(result) {
+        function getPlacementResult(result) {
             if (result && typeof result === 'object' && typeof result.success === 'boolean') {
-                return result.success;
+                return result;
             }
 
-            return googlePayComponent.get('placeOrderOutcome') === 'success';
+            return {
+                success: googlePayComponent.get('placeOrderOutcome') === 'success',
+                redirectUrl: googlePayComponent.get('placeOrderRedirectUrl')
+            };
+        }
+
+        function placeOrderOnce(paymentData) {
+            if (!placement) {
+                placement = processPayment(paymentData).then(result => {
+                    if (!result.success) {
+                        // Nothing was placed: the next authorization may try again
+                        placement = null;
+                    }
+
+                    return result;
+                });
+            }
+
+            return placement;
+        }
+
+        function errorState(reason, message) {
+            return {
+                transactionState: 'ERROR',
+                error: { intent: 'PAYMENT_AUTHORIZATION', reason: reason, message: message }
+            };
         }
 
         <?php
         /**
          * The Google Pay sheet waits for this result: it completes with success only once the order was placed,
-         * and otherwise shows the error, letting the shopper try again or close the sheet.
+         * and otherwise shows the error, letting the shopper try again or close the sheet. Navigation to the
+         * order's next page happens only after the sheet is completed (see onGooglePayButtonClick()).
          */
         ?>
         function onPaymentAuthorized(paymentData) {
-            return processPayment(paymentData).then(isPlaced => isPlaced
-                ? { transactionState: 'SUCCESS' }
-                : {
-                    transactionState: 'ERROR',
-                    error: {
-                        intent: 'PAYMENT_AUTHORIZATION',
-                        reason: 'PAYMENT_DATA_INVALID',
-                        message: '<?= $escaper->escapeJs(__('Your payment could not be completed. Please try again or choose another payment method.')) ?>'
-                    }
-                });
+            const current = placeOrderOnce(paymentData);
+            let timer;
+            const budget = new Promise(resolve => {
+                timer = setTimeout(() => resolve(STILL_PROCESSING), CALLBACK_BUDGET_MS);
+            });
+
+            return Promise.race([current, budget]).then(result => {
+                clearTimeout(timer);
+
+                if (result === STILL_PROCESSING) {
+                    // The sheet may be closed by now; a late success still takes the shopper on
+                    current.then(late => late.success && navigateTo(late.redirectUrl));
+
+                    return errorState(
+                        'OTHER_ERROR',
+                        '<?= $escaper->escapeJs(__('Your payment is still being processed. Please wait a moment; you will not be charged twice.')) ?>'
+                    );
+                }
+
+                if (result.success) {
+                    pendingRedirectUrl = result.redirectUrl;
+                    return { transactionState: 'SUCCESS' };
+                }
+
+                return errorState(
+                    'PAYMENT_DATA_INVALID',
+                    result.message || '<?= $escaper->escapeJs(__('Your payment could not be completed. Please try again or choose another payment method.')) ?>'
+                );
+            });
         }
 
-        function onGooglePayButtonClick(client) {
-            // Get the latest amount directly from the Magewire component
-            const currentTotal = googlePayComponent.get('amount');
+        let pendingRedirectUrl = '';
 
-            // First, validate all required checkout fields using Hyva Checkout validation API
-            hyvaCheckout.validation.validate().then(isValid => {
+        function onGooglePayButtonClick(client) {
+            if (placement) {
+                // A placement is still running: never start another one from this page
+                displayError('<?= $escaper->escapeJs(__('Your payment is still being processed. Please wait a moment; you will not be charged twice.')) ?>');
+                return;
+            }
+
+            // Validate the checkout and fetch the current totals from the server at the same time
+            Promise.all([
+                hyvaCheckout.validation.validate(),
+                googlePayComponent.getTransactionInfo()
+            ]).then(([isValid, transactionInfo]) => {
                 if (!isValid) {
                     displayError('Please complete all required information before proceeding with Google Pay');
+                    return;
+                }
+
+                if (!isValidTransactionInfo(transactionInfo)) {
+                    displayError('<?= $escaper->escapeJs(__('Google Pay is not available for this cart right now. Please refresh the page or choose another payment method.')) ?>');
                     return;
                 }
 
                 window.dispatchEvent(new CustomEvent('magewire:loader:start'));
 
                 try {
-                    // Create payment request with current total
-                    const paymentDataRequest = createPaymentDataRequest(currentTotal);
-
                     // The order is placed in onPaymentAuthorized(), before the sheet resolves
-                    client.loadPaymentData(paymentDataRequest)
-                        .finally(() => {
-                            window.dispatchEvent(new CustomEvent('magewire:loader:done'));
+                    client.loadPaymentData(createPaymentDataRequest(transactionInfo))
+                        .then(() => {
+                            // The sheet is completed: only now leave the page
+                            navigateTo(pendingRedirectUrl);
                         })
                         .catch(error => {
                             if (error.statusCode !== 'CANCELED') {
                                 displayError('Error with Google Pay: ' + (error.message || 'Unknown error'));
                             }
+                        })
+                        .finally(() => {
+                            window.dispatchEvent(new CustomEvent('magewire:loader:done'));
                         });
                 } catch (error) {
                     window.dispatchEvent(new CustomEvent('magewire:loader:done'));
