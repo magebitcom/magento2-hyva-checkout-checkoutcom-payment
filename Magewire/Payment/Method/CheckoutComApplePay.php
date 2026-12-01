@@ -41,6 +41,11 @@ class CheckoutComApplePay extends Component
     public const PAYMENT_SOURCE = 'checkout_com_apple_pay_source';
 
     /**
+     * Payment method code this component places orders for
+     */
+    public const METHOD_CODE = 'checkoutcom_apple_pay';
+
+    /**
      * @param CheckoutSession $checkoutSession
      * @param CheckoutComPlaceOrderService $placeOrderService
      * @param Utilities $checkoutViewModel
@@ -87,6 +92,9 @@ class CheckoutComApplePay extends Component
     /**
      * Place order and handle redirection
      *
+     * Only places the order when the quote is paid with this wallet and a wallet token was set in this session;
+     * the token is single use and is removed after the attempt.
+     *
      * @throws NoSuchEntityException
      * @throws LocalizedException
      * @return void
@@ -94,7 +102,20 @@ class CheckoutComApplePay extends Component
     public function placeOrder(): void
     {
         $quote = $this->checkoutSession->getQuote();
-        $orderId = $this->placeOrderService->placeOrder($quote);
+
+        if ($quote->getPayment()->getMethod() !== self::METHOD_CODE
+            || empty($this->checkoutSession->getData(self::PAYMENT_TOKEN))
+        ) {
+            $this->dispatchErrorMessage(__('Please select Apple Pay and authorize the payment again.'));
+            return;
+        }
+
+        try {
+            $orderId = $this->placeOrderService->placeOrder($quote);
+        } finally {
+            /** @noinspection PhpUndefinedMethodInspection */
+            $this->checkoutSession->unsetData(self::PAYMENT_TOKEN);
+        }
 
         if ($orderId) {
             $redirectUrl = $this->placeOrderService->getRedirectUrl($quote, $orderId);
