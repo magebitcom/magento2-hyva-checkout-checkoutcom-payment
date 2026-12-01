@@ -208,6 +208,32 @@ class CheckoutComMBWayStatusTest extends TestCase
         $this->assertSame(CheckoutComMBWayStatus::OUTCOME_SUCCESS, $this->poll()->outcome);
     }
 
+    public function testMountBindsThePageToTheSessionOrder(): void
+    {
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+
+        $component = $this->createComponent();
+        $component->mount();
+
+        $this->assertSame(self::ORDER_ID, $component->orderId);
+    }
+
+    public function testAnOldTabStopsWhenTheSessionNowHoldsANewerOrder(): void
+    {
+        $this->resolver->method('resolve')->willReturn($this->createOrder());
+        $this->webhooks = [$this->webhook('payment_approved', ['response_code' => '10000'])];
+        $this->restorer->expects($this->never())->method('restore');
+        $this->messages->expects($this->never())->method('addErrorMessage');
+
+        $component = $this->createComponent();
+        $component->orderId = self::ORDER_ID - 1;
+        $component->checkOrderStatus();
+
+        $this->assertFalse($component->isPolling);
+        $this->assertSame(CheckoutComMBWayStatus::OUTCOME_NOT_FOUND, $component->outcome);
+        $this->assertSame([], $component->redirects);
+    }
+
     public function testNothingToWaitFor(): void
     {
         $this->resolver->method('resolve')->willReturn(null);
@@ -220,6 +246,14 @@ class CheckoutComMBWayStatusTest extends TestCase
     }
 
     private function poll(): CheckoutComMBWayStatus
+    {
+        $component = $this->createComponent();
+        $component->checkOrderStatus();
+
+        return $component;
+    }
+
+    private function createComponent(): CheckoutComMBWayStatus
     {
         $select = $this->createMock(Select::class);
         $select->method('from')->willReturnSelf();
@@ -256,8 +290,6 @@ class CheckoutComMBWayStatusTest extends TestCase
                 $this->redirects[] = $url;
             }
         };
-
-        $component->checkOrderStatus();
 
         return $component;
     }

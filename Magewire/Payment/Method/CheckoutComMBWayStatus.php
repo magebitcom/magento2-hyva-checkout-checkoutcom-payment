@@ -113,6 +113,18 @@ class CheckoutComMBWayStatus extends Component
     public string $outcome = '';
 
     /**
+     * Entity id of the order this page was opened for, set on mount
+     *
+     * Every poll resolves the session's latest order; if that is no longer this order (the shopper placed a
+     * newer one in another tab), this page stops instead of acting on, or consuming the success session of,
+     * the newer order. Browser-writable, but only ever compared with the order resolved on the server, so
+     * changing it can at most stop polling.
+     *
+     * @var int
+     */
+    public int $orderId = 0;
+
+    /**
      * @param JsonSerializer $jsonSerializer
      * @param LoggerInterface $logger
      * @param ManagerInterface $messageManager
@@ -137,6 +149,22 @@ class CheckoutComMBWayStatus extends Component
     }
 
     /**
+     * Bind this page to the order it was opened for
+     *
+     * @return void
+     */
+    public function mount(): void
+    {
+        try {
+            $this->orderId = (int)$this->orderResolver->resolve()?->getEntityId();
+        } catch (Throwable $e) {
+            $this->logger->error('Checkout.com MB WAY: could not resolve the order on mount', [
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
      * Check the current order status through webhook data
      *
      * @return void
@@ -154,6 +182,14 @@ class CheckoutComMBWayStatus extends Component
 
             if ($order === null) {
                 $this->conclude(self::OUTCOME_NOT_FOUND);
+                return;
+            }
+
+            if ($this->orderId <= 0) {
+                $this->orderId = (int)$order->getEntityId();
+            } elseif ((int)$order->getEntityId() !== $this->orderId) {
+                // The session now points at a newer order: leave it to its own page
+                $this->stopPolling(self::OUTCOME_NOT_FOUND);
                 return;
             }
 
