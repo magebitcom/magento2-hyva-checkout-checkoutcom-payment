@@ -13,6 +13,7 @@ use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\Stdlib\DateTime\DateTime;
 use Magento\Quote\Model\Quote;
 use Magento\Sales\Api\Data\OrderInterface;
+use Magento\Store\Model\StoreManagerInterface;
 
 /**
  * Server-side record of the checkout session's latest Checkout.com payment attempt
@@ -51,10 +52,12 @@ class PaymentAttempt
     /**
      * @param CheckoutSession $checkoutSession
      * @param DateTime $dateTime
+     * @param StoreManagerInterface $storeManager
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
-        private readonly DateTime $dateTime
+        private readonly DateTime $dateTime,
+        private readonly StoreManagerInterface $storeManager
     ) {
     }
 
@@ -85,7 +88,7 @@ class PaymentAttempt
             'source' => $source,
             'order_id' => null,
             'increment_id' => null,
-            'started_at' => (int)$this->dateTime->gmtTimestamp(),
+            'started_at' => $this->now(),
         ]);
     }
 
@@ -136,6 +139,41 @@ class PaymentAttempt
         $attempt = $this->checkoutSession->getData(self::SESSION_KEY);
 
         return is_array($attempt) && isset($attempt['state'], $attempt['quote_id']) ? $attempt : null;
+    }
+
+    /**
+     * Get the record of the session's last order when it is an MB WAY order placed in the current store
+     *
+     * Still available after that order was deleted (e.g. by the gateway's failed-payment handling), so the
+     * status page can conclude.
+     *
+     * @return array|null
+     */
+    public function getMbWayAttempt(): ?array
+    {
+        $attempt = $this->get();
+
+        if ($attempt === null
+            || $attempt['state'] !== self::STATE_PLACED
+            || ($attempt['source'] ?? null) !== 'mbway'
+            || empty($attempt['order_id'])
+            || (int)$attempt['order_id'] !== (int)$this->checkoutSession->getLastOrderId()
+            || (int)$attempt['store_id'] !== (int)$this->storeManager->getStore()->getId()
+        ) {
+            return null;
+        }
+
+        return $attempt;
+    }
+
+    /**
+     * Get the current time as a UNIX timestamp
+     *
+     * @return int
+     */
+    public function now(): int
+    {
+        return (int)$this->dateTime->gmtTimestamp();
     }
 
     /**

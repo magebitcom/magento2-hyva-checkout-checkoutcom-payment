@@ -88,6 +88,14 @@ Text on waiting page while waiting on webhook events is customizable.
 
 Option to adjust interval at which customer waiting page will look for webhook updates. Recommended value is 3-5 seconds.
 
+* Waiting page outcome
+
+The waiting page stops polling and sends the customer back with a message when Checkout.com reports a decline
+(a response code of 20000 or more) or a terminal event (`payment_declined`, `payment_expired`, `payment_canceled`,
+`payment_voided`, `payment_capture_declined`, `payment_authentication_failed`), when the order is gone (with
+"Order action on failed payment" set to delete), or 10 minutes after the order was placed without an outcome. The
+customer's cart is restored in these cases.
+
 * Additional success states
 
 By default, the waiting page will result in success page only if webhook with response code '10000' is received. This
