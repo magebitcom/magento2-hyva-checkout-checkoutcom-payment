@@ -13,7 +13,9 @@ use Magebit\CheckoutComPayment\Model\Magewire\Payment\CheckoutComPlaceOrderServi
 use Magebit\CheckoutComPayment\ViewModel\Utilities;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\Exception\LocalizedException;
-use Magento\Framework\Exception\NoSuchEntityException;
+use Magento\Framework\UrlInterface;
+use Psr\Log\LoggerInterface;
+use Throwable;
 use Magewirephp\Magewire\Component;
 
 class CheckoutComGooglePay extends Component
@@ -41,14 +43,23 @@ class CheckoutComGooglePay extends Component
     public const PAYMENT_SOURCE = 'checkout_com_google_pay_source';
 
     /**
+     * Payment method code this component places orders for
+     */
+    public const METHOD_CODE = 'checkoutcom_google_pay';
+
+    /**
      * @param CheckoutSession $checkoutSession
      * @param CheckoutComPlaceOrderService $placeOrderService
      * @param Utilities $checkoutViewModel
+     * @param UrlInterface $urlBuilder
+     * @param LoggerInterface $logger
      */
     public function __construct(
         private readonly CheckoutSession $checkoutSession,
         private readonly CheckoutComPlaceOrderService $placeOrderService,
-        private readonly Utilities $checkoutViewModel
+        private readonly Utilities $checkoutViewModel,
+        private readonly UrlInterface $urlBuilder,
+        private readonly LoggerInterface $logger
     ) {
     }
 
@@ -87,18 +98,43 @@ class CheckoutComGooglePay extends Component
     /**
      * Place order and handle redirection
      *
-     * @throws NoSuchEntityException
-     * @throws LocalizedException
-     * @return void
+     * Only places the order when the quote is paid with this wallet and a wallet token was set in this session;
+     * the token is single use and is removed after the attempt.
+     *
+     * Returns the outcome to the wallet script: success only when the order was placed. A failure is shown to
+     * the shopper as an error message.
+     *
+     * @return array{success: bool}
      */
-    public function placeOrder(): void
+    public function placeOrder(): array
     {
         $quote = $this->checkoutSession->getQuote();
-        $orderId = $this->placeOrderService->placeOrder($quote);
 
-        if ($orderId) {
-            $redirectUrl = $this->placeOrderService->getRedirectUrl($quote, $orderId);
-            $this->redirect($redirectUrl, null, true);
+        if ($quote->getPayment()->getMethod() !== self::METHOD_CODE
+            || empty($this->checkoutSession->getData(self::PAYMENT_TOKEN))
+        ) {
+            $this->dispatchErrorMessage(__('Please select Google Pay and authorize the payment again.'));
+            return ['success' => false];
         }
+
+        try {
+            $orderId = $this->placeOrderService->placeOrder($quote);
+        } catch (LocalizedException $e) {
+            $this->dispatchErrorMessage($e->getMessage());
+            return ['success' => false];
+        } catch (Throwable $e) {
+            $this->logger->error('Checkout.com Google Pay: place order failed', ['exception' => $e]);
+            $this->dispatchErrorMessage(__('Something went wrong while processing your order. Please try again.'));
+            return ['success' => false];
+        } finally {
+            /** @noinspection PhpUndefinedMethodInspection */
+            $this->checkoutSession->unsetData(self::PAYMENT_TOKEN);
+        }
+
+        // Magewire redirects the browser to the URL as given: turn a route path into an absolute URL
+        $redirectUrl = $this->placeOrderService->getRedirectUrl($quote, $orderId);
+        $this->redirect($this->urlBuilder->getUrl($redirectUrl));
+
+        return ['success' => true];
     }
 }

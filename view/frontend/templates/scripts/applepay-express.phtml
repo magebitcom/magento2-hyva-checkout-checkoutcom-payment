@@ -430,12 +430,16 @@ if (!$appleConfig->isApplePayCartEnabled() && !$appleConfig->isApplePayMinicartE
 
                     const orderResult = await this.placeOrder(paymentData);
 
-                    if (orderResult.success) {
+                    if (orderResult && orderResult.success === true) {
                         this.applePaySession.completePayment(ApplePaySession.STATUS_SUCCESS);
-                        window.location.href = '<?= $escaper->escapeUrl($block->getUrl('checkout/onepage/success')) ?>';
+                        window.location.href = orderResult.redirectUrl
+                            || '<?= $escaper->escapeJs($block->getUrl('checkout/onepage/success')) ?>';
                     } else {
                         this.applePaySession.completePayment(ApplePaySession.STATUS_FAILURE);
-                        this.displayError(orderResult.error);
+                        this.displayError(
+                            (orderResult && orderResult.error)
+                            || '<?= $escaper->escapeJs(__('An error occurred while processing your payment.')) ?>'
+                        );
                     }
                 } catch (error) {
                     this.applePaySession.completePayment(ApplePaySession.STATUS_FAILURE);

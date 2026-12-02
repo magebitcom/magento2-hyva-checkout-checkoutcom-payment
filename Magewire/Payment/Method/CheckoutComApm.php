@@ -12,7 +12,7 @@ namespace Magebit\CheckoutComPayment\Magewire\Payment\Method;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationInterface;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultFactory;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultInterface;
-use Magebit\CheckoutComPayment\ViewModel\MbWay as Config;
+use Magebit\CheckoutComPayment\Model\Apm\ApmDataValidator;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magewirephp\Magewire\Component\Form;
 use Rakit\Validation\Validator;
@@ -42,6 +42,11 @@ class CheckoutComApm extends Form implements EvaluationInterface
     public const APM_DATA = 'checkoutcom_apm_data';
 
     /**
+     * Fields each alternative payment method may store, with the format each value must match
+     */
+    public const APM_FIELDS = ApmDataValidator::REQUIRED_FIELDS;
+
+    /**
      * @var string[]
      */
     protected $loader = [
@@ -53,12 +58,12 @@ class CheckoutComApm extends Form implements EvaluationInterface
     /**
      * @param Validator $validator
      * @param CheckoutSession $checkoutSession
-     * @param Config $config
+     * @param ApmDataValidator $apmDataValidator
      */
     public function __construct(
         Validator $validator,
         private readonly CheckoutSession $checkoutSession,
-        private readonly Config $config,
+        private readonly ApmDataValidator $apmDataValidator,
     ) {
         parent::__construct($validator);
     }
@@ -87,6 +92,11 @@ class CheckoutComApm extends Form implements EvaluationInterface
      */
     public function selectMethod(string $method): void
     {
+        if (!array_key_exists($method, $this->getAvailableApmMethods())) {
+            $this->dispatchErrorMessage(__('You need to select a payment method.'));
+            return;
+        }
+
         $this->selectedMethod = $method;
         $this->checkoutSession->setData(self::SELECTED_APM, $method);
     }
@@ -118,13 +128,22 @@ class CheckoutComApm extends Form implements EvaluationInterface
     /**
      * Update APM data in session
      *
+     * Only the known fields of a known method are stored, and only when the value is empty or matches the
+     * field's format, so browser input never adds other keys to the payment request.
+     *
      * @param string $method
      * @param string $key
-     * @param $value
+     * @param string $value
      * @return void
      */
-    public function updateApmData(string $method, string $key, $value): void
+    private function updateApmData(string $method, string $key, string $value): void
     {
+        $pattern = self::APM_FIELDS[$method][$key] ?? null;
+
+        if ($pattern === null || ($value !== '' && !preg_match($pattern, $value))) {
+            return;
+        }
+
         $apmData = $this->checkoutSession->getData(self::APM_DATA) ?: [];
 
         if (!isset($apmData[$method])) {
@@ -156,23 +175,25 @@ class CheckoutComApm extends Form implements EvaluationInterface
      */
     public function evaluateCompletion(EvaluationResultFactory $resultFactory): EvaluationResultInterface
     {
-        if (empty($this->selectedMethod)) {
+        if (empty($this->selectedMethod)
+            || !array_key_exists($this->selectedMethod, $this->getAvailableApmMethods())
+        ) {
             return $resultFactory->createErrorMessageEvent()
                 ->withCustomEvent('payment:method:error')
                 ->withMessage('You need to select a payment method.');
         }
 
         if ($this->selectedMethod === 'mbway') {
-            if (empty($this->mbwayCountryCode) || empty($this->mbwayPhoneNumber)) {
-                return $resultFactory->createErrorMessageEvent()
-                    ->withCustomEvent('payment:method:error')
-                    ->withMessage('Please complete all required fields for MB WAY payment.');
-            }
+            // Same rules the place-order service applies to the data it sends to Checkout.com
+            $error = $this->apmDataValidator->validate('mbway', [
+                'country_code' => $this->mbwayCountryCode,
+                'number' => $this->mbwayPhoneNumber,
+            ]);
 
-            if ($this->config->isPhoneValidationEnabled() && !$this->isNumberValid($this->mbwayPhoneNumber)) {
+            if ($error !== null) {
                 return $resultFactory->createErrorMessageEvent()
                     ->withCustomEvent('payment:method:error')
-                    ->withMessage('Please enter a valid phone number. It should be 9 digits and start with 9.');
+                    ->withMessage((string)$error);
             }
         }
 
@@ -187,6 +208,6 @@ class CheckoutComApm extends Form implements EvaluationInterface
      */
     public function isNumberValid($phoneNumber): bool
     {
-        return strlen($phoneNumber) === 9 && str_starts_with($phoneNumber, '9');
+        return $this->apmDataValidator->isPortuguesePhoneNumber((string)$phoneNumber);
     }
 }

@@ -9,8 +9,10 @@ declare(strict_types=1);
 
 namespace Magebit\CheckoutComPayment\Controller\Onepage;
 
+use Magebit\CheckoutComPayment\Model\Order\MbWayOrderResolver;
 use Magento\Framework\App\Action\HttpGetActionInterface;
 use Magento\Framework\Controller\Result\Redirect;
+use Magento\Framework\Controller\Result\RedirectFactory;
 use Magento\Framework\View\Result\Page;
 use Magento\Framework\View\Result\PageFactory;
 
@@ -18,19 +20,27 @@ class Status implements HttpGetActionInterface
 {
     /**
      * @param PageFactory $resultPageFactory
+     * @param RedirectFactory $resultRedirectFactory
+     * @param MbWayOrderResolver $orderResolver
      */
     public function __construct(
-        private readonly PageFactory $resultPageFactory
+        private readonly PageFactory $resultPageFactory,
+        private readonly RedirectFactory $resultRedirectFactory,
+        private readonly MbWayOrderResolver $orderResolver
     ) {
     }
 
     /**
-     * Show payment status page
+     * Show payment status page, only for the MB WAY order placed in this checkout session
      *
      * @return Page|Redirect
      */
     public function execute(): Page|Redirect
     {
+        if ($this->orderResolver->resolve() === null) {
+            return $this->resultRedirectFactory->create()->setPath('checkout/cart');
+        }
+
         return $this->resultPageFactory->create();
     }
 }
